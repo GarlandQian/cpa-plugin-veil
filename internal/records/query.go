@@ -75,7 +75,14 @@ func (s *Store) List(before int64, limit int, f Filter) ([]Record, bool) {
 	}
 	// What memory no longer holds, older than all it does.
 	all := days(dir)
+	maxDay := ""
+	if oldest < math.MaxInt64 {
+		maxDay = time.UnixMicro(oldest).Local().AddDate(0, 0, 1).Format(dayForm)
+	}
 	for i := len(all) - 1; i >= 0; i-- {
+		if maxDay != "" && all[i].day > maxDay {
+			continue
+		}
 		var day []Record
 		read(all[i].path, func(r Record) {
 			if r.Key < oldest && f.match(r) {
@@ -408,7 +415,9 @@ func (s *Store) dayAggs(names []string) map[string]*agg {
 			s.disk.aggs = map[string]cachedAgg{}
 		}
 		for day, c := range fresh {
-			s.disk.aggs[day] = c
+			if cur, ok := s.disk.aggs[day]; !ok || c.size > cur.size {
+				s.disk.aggs[day] = c
+			}
 		}
 	}
 	s.mu.Unlock()

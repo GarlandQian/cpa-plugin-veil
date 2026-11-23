@@ -60,3 +60,17 @@ func TestInvalidDetectionOptionsFailTheConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptySkipEntriesDoNotSkipRequests(t *testing.T) {
+	plugin, err := buildPlugin(t, []byte("skip_models: [\"\", \" \"]\nskip_formats: [\"\"]\n"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(intercept(t, plugin, abiRequestInterceptRequest{
+		Model: "gpt-4",
+		Body:  []byte(`{"input":"mail alice@acme-corp.cn"}`),
+	}))
+	if strings.Contains(got, "alice@acme-corp.cn") || !strings.Contains(got, "{{EMAIL_") {
+		t.Fatalf("empty skip entry skipped masking: %s", got)
+	}
+}

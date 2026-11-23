@@ -3,6 +3,7 @@ package detect
 import (
 	"crypto/sha256"
 	"sync"
+	"unsafe"
 )
 
 const (
@@ -19,7 +20,7 @@ const (
 // offsets are kept, never the text. The cache belongs to one Detector, whose
 // rules never change, so the text alone is the key.
 type hitCache struct {
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	cur  map[[sha256.Size]byte][]Hit
 	prev map[[sha256.Size]byte][]Hit
 }
@@ -33,17 +34,22 @@ func cacheKey(text string) ([sha256.Size]byte, bool) {
 	if len(text) < cacheMinLen {
 		return [sha256.Size]byte{}, false
 	}
-	return sha256.Sum256([]byte(text)), true
+	return sha256.Sum256(unsafe.Slice(unsafe.StringData(text), len(text))), true
 }
 
 func (c *hitCache) get(key [sha256.Size]byte) ([]Hit, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
 	hits, ok := c.cur[key]
+	c.mu.RUnlock()
 	if !ok {
-		if hits, ok = c.prev[key]; ok {
-			c.store(key, hits)
+		c.mu.Lock()
+		hits, ok = c.cur[key]
+		if !ok {
+			if hits, ok = c.prev[key]; ok {
+				c.store(key, hits)
+			}
 		}
+		c.mu.Unlock()
 	}
 	if !ok {
 		return nil, false

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -155,27 +154,18 @@ func (r *pluginRuntime) stopUnmasked(ctx context.Context, method string, request
 	return out
 }
 
-// readRequestCall decodes a request hook's call. The Host always names the
-// Body, null when there is none, so a call that does not is no request with
-// nothing to mask but a Host that calls the field something else.
+// readRequestCall decodes a request hook's call in one pass. The Host always
+// names the Body, null when there is none, so a call that does not is no
+// request with nothing to mask but a Host that calls the field something else.
 func readRequestCall(request []byte) (abiRequestInterceptRequest, error) {
-	var req abiRequestInterceptRequest
-	if err := json.Unmarshal(request, &req); err != nil {
+	req, hasBody, err := decodeRequestCall(request)
+	if err != nil {
 		return abiRequestInterceptRequest{}, errors.New("the call cannot be read: " + decodeFailure(err))
 	}
-	if len(req.Body) > 0 {
-		return req, nil
+	if !hasBody {
+		return abiRequestInterceptRequest{}, errors.New("the call has no Body field")
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(request, &fields); err != nil {
-		return abiRequestInterceptRequest{}, errors.New("the call cannot be read: " + decodeFailure(err))
-	}
-	for name := range fields {
-		if strings.EqualFold(name, "Body") {
-			return req, nil
-		}
-	}
-	return abiRequestInterceptRequest{}, errors.New("the call has no Body field")
+	return req, nil
 }
 
 // decodeFailure says why a call did not decode without quoting it: a JSON
@@ -226,14 +216,14 @@ func (r *pluginRuntime) handle(ctx context.Context, method string, request []byt
 		p.trips.Complete(done.RequestID)
 		return abiOKEnvelope(struct{}{})
 	case pluginabi.MethodResponseInterceptAfter:
-		var req abiResponseInterceptRequest
-		if errDecode := json.Unmarshal(request, &req); errDecode != nil {
+		req, errDecode := decodeResponseCall(request)
+		if errDecode != nil {
 			return nil, errDecode
 		}
 		return abiOKEnvelope(p.interceptResponse(withHostCallbackID(ctx, req.HostCallbackID), req))
 	case pluginabi.MethodResponseInterceptStreamChunk:
-		var req abiStreamChunkInterceptRequest
-		if errDecode := json.Unmarshal(request, &req); errDecode != nil {
+		req, errDecode := decodeStreamChunkCall(request)
+		if errDecode != nil {
 			return nil, errDecode
 		}
 		return abiOKEnvelope(p.interceptStreamChunk(withHostCallbackID(ctx, req.HostCallbackID), req))

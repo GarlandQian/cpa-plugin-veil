@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"hash"
 	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/GarlandQian/cpa-plugin-veil/internal/detect"
 	"github.com/GarlandQian/cpa-plugin-veil/internal/fields"
@@ -41,6 +43,8 @@ type Masker struct {
 	vault    *vault.Vault
 	sent     *sentForms
 	actions  map[string]Action
+	hasBlock bool
+	hasWarn  bool
 	// values says Report.Values is wanted, for a Masking record
 	values bool
 }
@@ -54,7 +58,24 @@ func New(d *detect.Detector, v *vault.Vault) *Masker {
 // say (Mask where they say nothing) and shares m's vault and Sent forms, for
 // a config reload.
 func (m *Masker) WithPolicy(d *detect.Detector, actions map[string]Action) *Masker {
-	return &Masker{detector: d, vault: m.vault, sent: m.sent, actions: actions, values: m.values}
+	var hasBlock, hasWarn bool
+	for _, a := range actions {
+		switch a {
+		case Block:
+			hasBlock = true
+		case Warn:
+			hasWarn = true
+		}
+	}
+	return &Masker{
+		detector: d,
+		vault:    m.vault,
+		sent:     m.sent,
+		actions:  actions,
+		hasBlock: hasBlock,
+		hasWarn:  hasWarn,
+		values:   m.values,
+	}
 }
 
 // WithValues returns m, telling each value in Report.Values when on.
@@ -65,6 +86,9 @@ func (m *Masker) WithValues(on bool) *Masker {
 }
 
 func (m *Masker) action(kind string) Action {
+	if len(m.actions) == 0 {
+		return Mask
+	}
 	if a, ok := m.actions[kind]; ok {
 		return a
 	}
@@ -125,9 +149,13 @@ func (m *Masker) detectAll(fs []*fields.Field, todo []int) [][]span {
 	out := make([][]span, len(fs))
 	one := func(i int) {
 		f := fs[i]
-		var hits []span
-		for _, h := range m.detector.DetectField(fieldKey(f.Path), f.Text) {
-			hits = append(hits, span{h.Start, h.End, string(h.Kind), h.Rule})
+		rawHits := m.detector.DetectField(f.Key, f.Text)
+		if len(rawHits) == 0 {
+			return
+		}
+		hits := make([]span, len(rawHits))
+		for j, h := range rawHits {
+			hits[j] = span{h.Start, h.End, string(h.Kind), h.Rule}
 		}
 		out[i] = hits
 	}
@@ -196,17 +224,21 @@ func (m *Masker) Mask(scope string, body []byte) ([]byte, Report, error) {
 	}
 
 	type pending struct {
-		key  [sha256.Size]byte
-		hits []span
+		idx       int
+		key       [sha256.Size]byte
+		hits      []span
+		phSpans   [][]int
+		phChecked bool
 	}
 	spans := make([][]span, len(w.Fields))
 	keys := make([][sha256.Size]byte, len(w.Fields))
 	var todo []int // the fields to detect
+	sha := sha256.New()
 	for i, f := range w.Fields {
 		if len(f.Text) < minFieldLen {
 			continue
 		}
-		keys[i] = sentKey(scope, f.Text)
+		keys[i] = sentKey(sha, scope, f.Text)
 		if frozen, ok := m.sent.get(keys[i]); ok {
 			spans[i] = frozen
 			continue
@@ -215,40 +247,82 @@ func (m *Masker) Mask(scope string, body []byte) ([]byte, Report, error) {
 	}
 	detected := m.detectAll(w.Fields, todo)
 
-	fresh := map[int]*pending{}
+	fresh := make([]pending, len(todo))
 	// minted are the Placeholders this request recorded for the first time
-	minted := map[string]bool{}
-	for _, i := range todo {
+	var minted map[string]bool
+	if m.values {
+		minted = map[string]bool{}
+	}
+	hasStandIns := m.vault.HasStandIns(scope)
+	hasKnown := m.vault.HasKnown(scope)
+	for ti, i := range todo {
 		f := w.Fields[i]
-		hits := outsidePlaceholders(f.Text, detected[i])
-		hits = m.notStandIns(scope, f.Text, hits)
-		// Minting makes the value Known, so it is masked across the request.
-		for _, h := range hits {
-			if m.action(h.kind) == Mask {
-				if p, created := m.vault.Mint(scope, h.kind, f.Text[h.start:h.end]); created && m.values {
-					minted[p] = true
+		hits := detected[i]
+		var phSpans [][]int
+		var phChecked bool
+		if len(hits) > 0 {
+			phSpans = vault.PlaceholderSpans(f.Text)
+			phChecked = true
+			hits = outsidePlaceholderSpans(phSpans, hits)
+			if hasStandIns && len(hits) > 0 {
+				hits = m.notStandIns(scope, f.Text, hits)
+			}
+			// Minting makes the value Known, so it is masked across the request.
+			for _, h := range hits {
+				if m.action(h.kind) == Mask {
+					if p, created := m.vault.Mint(scope, h.kind, f.Text[h.start:h.end]); created && m.values {
+						minted[p] = true
+					}
 				}
 			}
+			if !hasKnown && m.vault.HasKnown(scope) {
+				hasKnown = true
+			}
 		}
-		fresh[i] = &pending{key: keys[i], hits: hits}
+		fresh[ti] = pending{idx: i, key: keys[i], hits: hits, phSpans: phSpans, phChecked: phChecked}
 	}
-	for i, p := range fresh {
+	for ti := range fresh {
+		p := &fresh[ti]
+		i := p.idx
+		if !hasKnown || len(w.Fields[i].Text) < vault.KnownMinLen {
+			spans[i] = p.hits
+			continue
+		}
 		f := w.Fields[i]
+		matches := m.vault.KnownMatches(scope, f.Text)
+		if len(matches) == 0 {
+			spans[i] = p.hits
+			continue
+		}
 		var known []span
-		for _, k := range m.vault.KnownMatches(scope, f.Text) {
+		for _, k := range matches {
 			// A value allowed since it became Known is let through too.
 			if !m.detector.Allowed(f.Text[k.Start:k.End]) {
 				known = append(known, span{k.Start, k.End, k.Kind, RuleKnown})
 			}
 		}
-		spans[i] = merge(p.hits, outsidePlaceholders(f.Text, known))
+		if len(known) == 0 {
+			spans[i] = p.hits
+			continue
+		}
+		if !p.phChecked {
+			p.phSpans = vault.PlaceholderSpans(f.Text)
+		}
+		known = outsidePlaceholderSpans(p.phSpans, known)
+		if len(p.hits) == 0 {
+			spans[i] = known
+		} else {
+			spans[i] = merge(p.hits, known)
+		}
 	}
 
 	report := Report{Counts: map[string]int{}, Warned: map[string]int{}, Blocked: map[string]int{}}
-	for i, f := range w.Fields {
-		for _, s := range spans[i] {
-			if m.action(s.kind) == Block {
-				tally(report.Blocked, &report.BlockedPaths, s.kind, f.Path)
+	if m.hasBlock {
+		for i, f := range w.Fields {
+			for _, s := range spans[i] {
+				if m.action(s.kind) == Block {
+					tally(report.Blocked, &report.BlockedPaths, s.kind, f.Path)
+				}
 			}
 		}
 	}
@@ -271,26 +345,39 @@ func (m *Masker) Mask(scope string, body []byte) ([]byte, Report, error) {
 						reps[j] = m.vault.Peek(scope, s.kind, raw)
 					}
 				}
-				values.addField(f.Text, f.Path, spans[i], reps, m.action, minted, false)
+				values.addField(f.Text, f.Path, spans[i], reps, m.action, minted, false, "", nil)
 			}
 			report.Values = values.list
 		}
 		return nil, report, nil
 	}
-	for i, p := range fresh {
-		m.sent.put(p.key, spans[i])
+	if len(fresh) > 0 {
+		m.sent.mu.Lock()
+		for _, p := range fresh {
+			m.sent.store(p.key, spans[p.idx])
+		}
+		m.sent.mu.Unlock()
 	}
 
 	for i, f := range w.Fields {
+		fieldSpans := spans[i]
+		if len(fieldSpans) == 0 {
+			continue
+		}
 		var b strings.Builder
+		b.Grow(len(f.Text) + len(fieldSpans)*16)
 		prev := 0
 		var reps []string
+		var offsets [][2]int
 		if values != nil {
-			reps = make([]string, len(spans[i]))
+			reps = make([]string, len(fieldSpans))
+			offsets = make([][2]int, len(fieldSpans))
 		}
-		for j, s := range spans[i] {
+		sawWarn := false
+		for j, s := range fieldSpans {
 			raw := f.Text[s.start:s.end]
-			if m.action(s.kind) == Warn {
+			if m.hasWarn && m.action(s.kind) == Warn {
+				sawWarn = true
 				tally(report.Warned, &report.WarnedPaths, s.kind, f.Path)
 				if values != nil {
 					reps[j] = m.vault.Peek(scope, s.kind, raw)
@@ -298,22 +385,31 @@ func (m *Masker) Mask(scope string, body []byte) ([]byte, Report, error) {
 				continue
 			}
 			p := m.vault.Placeholder(scope, s.kind, raw)
+			b.WriteString(f.Text[prev:s.start])
 			if values != nil {
 				reps[j] = p
+				offsets[j][0] = b.Len()
+				b.WriteString(p)
+				offsets[j][1] = b.Len()
+			} else {
+				b.WriteString(p)
 			}
-			b.WriteString(f.Text[prev:s.start])
-			b.WriteString(p)
 			prev = s.end
 			tally(report.Counts, &report.Paths, s.kind, f.Path)
 		}
-		if values != nil && len(spans[i]) > 0 {
-			values.addField(f.Text, f.Path, spans[i], reps, m.action, minted, true)
+		var maskedText string
+		if prev > 0 {
+			b.WriteString(f.Text[prev:])
+			maskedText = b.String()
+			f.Doc.SetString(f.Value, maskedText)
 		}
-		if prev == 0 {
-			continue
+		if values != nil {
+			if sawWarn {
+				values.addField(f.Text, f.Path, fieldSpans, reps, m.action, minted, true, "", nil)
+			} else {
+				values.addField(f.Text, f.Path, fieldSpans, reps, m.action, minted, true, maskedText, offsets)
+			}
 		}
-		b.WriteString(f.Text[prev:])
-		f.Doc.SetString(f.Value, b.String())
 	}
 	w.Commit()
 	if values != nil {
@@ -328,7 +424,7 @@ func (m *Masker) Mask(scope string, body []byte) ([]byte, Report, error) {
 // notStandIns drops the hits that are a Stand-in already: a home folder
 // masked once reads /Users/qmzvkrta, which the home rule finds again.
 func (m *Masker) notStandIns(scope, text string, hits []span) []span {
-	if !m.vault.HasStandIns(scope) {
+	if len(hits) == 0 || !m.vault.HasStandIns(scope) {
 		return hits
 	}
 	out := hits[:0]
@@ -340,21 +436,11 @@ func (m *Masker) notStandIns(scope, text string, hits []span) []span {
 	return out
 }
 
-// fieldKey is the name of the member a field is the value of, or "" for
-// an array's element.
-func fieldKey(path string) string {
-	key := path[strings.LastIndexByte(path, '.')+1:]
-	if strings.HasSuffix(key, "]") {
-		return ""
-	}
-	return key
-}
-
-func sentKey(scope, text string) [sha256.Size]byte {
-	h := sha256.New()
-	h.Write([]byte(scope))
+func sentKey(h hash.Hash, scope, text string) [sha256.Size]byte {
+	h.Reset()
+	h.Write(unsafe.Slice(unsafe.StringData(scope), len(scope)))
 	h.Write([]byte{0})
-	h.Write([]byte(text))
+	h.Write(unsafe.Slice(unsafe.StringData(text), len(text)))
 	var key [sha256.Size]byte
 	h.Sum(key[:0])
 	return key
@@ -362,7 +448,13 @@ func sentKey(scope, text string) [sha256.Size]byte {
 
 // outsidePlaceholders drops spans that touch a Placeholder already in text.
 func outsidePlaceholders(text string, spans []span) []span {
-	placeholders := vault.PlaceholderSpans(text)
+	if len(spans) == 0 {
+		return spans
+	}
+	return outsidePlaceholderSpans(vault.PlaceholderSpans(text), spans)
+}
+
+func outsidePlaceholderSpans(placeholders [][]int, spans []span) []span {
 	if len(placeholders) == 0 || len(spans) == 0 {
 		return spans
 	}
@@ -405,7 +497,7 @@ func merge(hits, known []span) []span {
 // sentForms remembers, per Caller scope and text, the spans a text was
 // masked at the first time it went upstream, in two bounded generations.
 type sentForms struct {
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	cur  map[[sha256.Size]byte][]span
 	prev map[[sha256.Size]byte][]span
 }
@@ -418,12 +510,18 @@ func newSentForms() *sentForms {
 }
 
 func (s *sentForms) get(key [sha256.Size]byte) ([]span, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if spans, ok := s.cur[key]; ok {
+	s.mu.RLock()
+	spans, ok := s.cur[key]
+	s.mu.RUnlock()
+	if ok {
 		return spans, true
 	}
-	spans, ok := s.prev[key]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if spans, ok = s.cur[key]; ok {
+		return spans, true
+	}
+	spans, ok = s.prev[key]
 	if ok {
 		s.store(key, spans)
 	}

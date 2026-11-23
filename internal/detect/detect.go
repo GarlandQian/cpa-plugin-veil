@@ -110,11 +110,12 @@ type span struct {
 
 // Detector holds the compiled rules and the user's settings.
 type Detector struct {
-	secrets *secretDetector
-	rules   []rule
-	cats    map[string]bool
-	terms   []termRule
-	allow   map[string]bool
+	secrets   *secretDetector
+	rules     []rule
+	prefilter *rulePrefilter
+	cats      map[string]bool
+	terms     []termRule
+	allow     map[string]bool
 	// user are the rules the user wrote, which the guards leave alone
 	user  map[string]bool
 	cache *hitCache
@@ -184,6 +185,7 @@ func New(rules []byte, opts Options) (*Detector, error) {
 			d.allow[strings.ToLower(v)] = true
 		}
 	}
+	d.prefilter = newRulePrefilter(d.rules, contextSecretKeywords, secretContextKeywords)
 	return d, nil
 }
 
@@ -231,9 +233,13 @@ func (d *Detector) Allowed(v string) bool {
 // detect runs every layer on text, bypassing the cache.
 func (d *Detector) detect(text string) []Hit {
 	on := func(cat string) bool { return d.cats[cat] }
-	spans := runRules(text, d.rules, on)
+	var buf [64]bool
+	flagged, hasDigit, hasUpper := d.prefilter.scan(text, buf[:0])
+	spans := runRules(text, d.rules, on, flagged, hasDigit, hasUpper)
 	if on(catSecrets) {
-		spans = append(spans, d.secrets.detect(text)...)
+		ctxSlot := len(d.rules)
+		entSlot := ctxSlot + 1
+		spans = append(spans, d.secrets.detect(text, flagged[ctxSlot], flagged[entSlot])...)
 	}
 	spans = d.guard(text, spans)
 	spans = append(spans, d.findTerms(text)...)

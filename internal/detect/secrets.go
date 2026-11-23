@@ -16,10 +16,26 @@ const (
 
 // 上下文型口令：藏在句子里的密码/token，如「我的密码是 hunter2」「api_key: xxx」。
 var reContextSecret = regexp.MustCompile(
-	`(?i)(密码|口令|密钥|password|passwd|pwd|secret|token|api[_\s-]?key)\s*(?:是|为|:|：|=)\s*['"]?([^\s'"，。；;]{4,})`)
+	`((?i:密码|口令|密钥|password|passwd|pwd|secret|token|api[_\s-]?key))\s*(?:是|为|:|：|=)\s*['"]?([^\s'"，。；;]{4,})`)
 
-// 高熵兜底：抓不匹配任何已知格式的随机串。
-var reEntropyToken = regexp.MustCompile(`[A-Za-z0-9+/=_\-]{20,}`)
+// contextSecretKeywords 和 secretContextKeywords 用于单遍预筛，无任何
+// 对应词出现时直接跳过 reContextSecret 和高熵兜底扫描。
+var contextSecretKeywords = []string{"password", "passwd", "pwd", "secret", "token", "api", "密码", "口令", "密钥"}
+
+var secretContextKeywords = []string{
+	"password", "passwd", "pwd", "secret", "token", "key", "bearer",
+	"authorization", "credential", "jwt", "密码", "口令", "密钥", "凭证", "令牌", "鉴权",
+}
+
+// entropyTokenChar matches [A-Za-z0-9+/=_-] for the direct high-entropy run
+// scanner (replacing reEntropyToken without regex overhead).
+var entropyTokenChar = func() [256]bool {
+	var t [256]bool
+	for _, b := range []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-") {
+		t[b] = true
+	}
+	return t
+}()
 
 // 密钥语义关键词。命中表示候选串身处"明显在谈密钥"的上下文里，
 // 高熵兜底只在这种上下文里生效。
@@ -245,7 +261,7 @@ func (sd *secretDetector) loadBuiltin(disabled map[string]bool) {
 }
 
 // detect 返回密钥/凭证的命中区间。
-func (sd *secretDetector) detect(text string) []span {
+func (sd *secretDetector) detect(text string, hasContextKeyword, hasEntropyKeyword bool) []span {
 	var spans []span
 
 	// gitleaks 规则：关键词预筛 —— 一遍扫描找出文本里出现了哪些规则的关键词，
@@ -282,63 +298,74 @@ func (sd *secretDetector) detect(text string) []span {
 		}
 	}
 	// 上下文口令：只脱掉 value（第 2 个分组）
-	for _, m := range reContextSecret.FindAllStringSubmatchIndex(text, -1) {
-		if sd.noContext {
-			break
-		}
-		if len(m) >= 6 && m[4] >= 0 {
-			value := text[m[4]:m[5]]
-			// 口令类关键词归 PASSWORD，其余（密钥、token 等）归 SECRET
-			kind := KindSecret
-			switch strings.ToLower(text[m[2]:m[3]]) {
-			case "密码", "口令", "password", "passwd", "pwd":
-				kind = KindPassword
+	if !sd.noContext && hasContextKeyword {
+		for _, m := range reContextSecret.FindAllStringSubmatchIndex(text, -1) {
+			if len(m) >= 6 && m[4] >= 0 {
+				value := text[m[4]:m[5]]
+				// 口令类关键词归 PASSWORD，其余（密钥、token 等）归 SECRET
+				kind := KindSecret
+				switch strings.ToLower(text[m[2]:m[3]]) {
+				case "密码", "口令", "password", "passwd", "pwd":
+					kind = KindPassword
+				}
+				// 模板变量（${TOKEN} / {{ X }} 等）不是真值，跳过；代码里给密钥起的名字、
+				// 版本号、路径、文件行号、代码表达式也不是（见 fieldvalue.go）
+				if isTemplateVar(value) || namesASecret(value) || versionValue(value) || pathValue(value) || lineRef(value) ||
+					codeValue(value, kind == KindPassword) {
+					continue
+				}
+				// 低熵短串（"REPLACE_ME" / "TODO" / "null" / "abc" 等占位符）跳过
+				if len(value) <= 16 && shannonEntropy(value) < 3.0 {
+					continue
+				}
+				spans = append(spans, span{m[4], m[5], kind, "context-secret"})
 			}
-			// 模板变量（${TOKEN} / {{ X }} 等）不是真值，跳过；代码里给密钥起的名字、
-			// 版本号、路径、文件行号、代码表达式也不是（见 fieldvalue.go）
-			if isTemplateVar(value) || namesASecret(value) || versionValue(value) || pathValue(value) || lineRef(value) ||
-				codeValue(value, kind == KindPassword) {
-				continue
-			}
-			// 低熵短串（"REPLACE_ME" / "TODO" / "null" / "abc" 等占位符）跳过
-			if len(value) <= 16 && shannonEntropy(value) < 3.0 {
-				continue
-			}
-			spans = append(spans, span{m[4], m[5], kind, "context-secret"})
 		}
 	}
-	// 高熵兜底
-	for _, m := range reEntropyToken.FindAllStringIndex(text, -1) {
-		if sd.noEntropy {
-			break
-		}
-		s, e := m[0], m[1]
-		// NAME=value is one run of the token's characters; the value is
-		// the candidate, its name never a part of it.
-		if i := strings.IndexByte(text[s:e], '='); i > 0 && s+i+1 < e && text[s+i+1] != '=' && identRe.MatchString(text[s:s+i]) {
-			s += i + 1
-			if e-s < 16 {
+	// 高熵兜底：直接扫描 [A-Za-z0-9+/=_-]{20,} 连续区间
+	if !sd.noEntropy && hasEntropyKeyword {
+		n := len(text)
+		for pos := 0; pos < n; {
+			if !entropyTokenChar[text[pos]] {
+				pos++
 				continue
 			}
-		}
-		cand := text[s:e]
+			s := pos
+			pos++
+			for pos < n && entropyTokenChar[text[pos]] {
+				pos++
+			}
+			e := pos
+			if e-s < 20 {
+				continue
+			}
+			// NAME=value is one run of the token's characters; the value is
+			// the candidate, its name never a part of it.
+			if i := strings.IndexByte(text[s:e], '='); i > 0 && s+i+1 < e && text[s+i+1] != '=' && identRe.MatchString(text[s:s+i]) {
+				s += i + 1
+				if e-s < 16 {
+					continue
+				}
+			}
+			cand := text[s:e]
 
-		strong := hasStrongSecretContext(text, s, e)
-		// 强上下文（Bearer / token= 等）凌驾于路径检查：避免 Bearer abc/xyz== 被路径规则误放
-		if !strong && isOnPathOrURLBoundary(text, s, e) {
-			continue
-		}
-		// 形态识别：模板变量 / 标准 hash / UUID / 业务 ID 都不是密钥
-		if isTemplateVar(cand) || isHexHash(cand) || isUUID(cand) || isBusinessIDAssignment(cand) {
-			continue
-		}
-		// 只在附近有密钥语义关键词时才做熵判断：无语境的随机串（base64、
-		// 随机 ID、压缩代码）不算密钥
-		if !hasSecretContext(text, s, e) {
-			continue
-		}
-		if shannonEntropy(cand) >= entropyMin {
-			spans = append(spans, span{s, e, KindSecret, "high-entropy"})
+			strong := hasStrongSecretContext(text, s, e)
+			// 强上下文（Bearer / token= 等）凌驾于路径检查：避免 Bearer abc/xyz== 被路径规则误放
+			if !strong && isOnPathOrURLBoundary(text, s, e) {
+				continue
+			}
+			// 形态识别：模板变量 / 标准 hash / UUID / 业务 ID 都不是密钥
+			if isTemplateVar(cand) || isHexHash(cand) || isUUID(cand) || isBusinessIDAssignment(cand) {
+				continue
+			}
+			// 只在附近有密钥语义关键词时才做熵判断：无语境的随机串（base64、
+			// 随机 ID、压缩代码）不算密钥
+			if !hasSecretContext(text, s, e) {
+				continue
+			}
+			if shannonEntropy(cand) >= entropyMin {
+				spans = append(spans, span{s, e, KindSecret, "high-entropy"})
+			}
 		}
 	}
 	return spans

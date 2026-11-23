@@ -92,7 +92,22 @@ func parseConfig(raw []byte) (veilConfig, []string, error) {
 			removed = append(removed, key)
 		}
 	}
+	cfg.SkipModels = nonEmptyTrimmed(cfg.SkipModels)
+	cfg.SkipFormats = nonEmptyTrimmed(cfg.SkipFormats)
 	return cfg, removed, nil
+}
+
+func nonEmptyTrimmed(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // configuredKey accepts the same encoding as veil.key, so copying an existing
@@ -158,12 +173,19 @@ func resolveRulePath(pluginDir, path, field string) (string, error) {
 func (cfg *veilConfig) shouldSkip(model, requestedModel, format string) bool {
 	for _, m := range cfg.SkipModels {
 		trimmed := strings.TrimSpace(m)
-		if strings.EqualFold(trimmed, model) || strings.EqualFold(trimmed, requestedModel) {
+		if trimmed == "" {
+			continue
+		}
+		if (model != "" && strings.EqualFold(trimmed, model)) || (requestedModel != "" && strings.EqualFold(trimmed, requestedModel)) {
 			return true
 		}
 	}
 	for _, f := range cfg.SkipFormats {
-		if strings.EqualFold(strings.TrimSpace(f), format) {
+		trimmed := strings.TrimSpace(f)
+		if trimmed == "" {
+			continue
+		}
+		if format != "" && strings.EqualFold(trimmed, format) {
 			return true
 		}
 	}

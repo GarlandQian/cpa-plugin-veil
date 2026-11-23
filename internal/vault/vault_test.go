@@ -246,3 +246,45 @@ func TestConcurrentUse(t *testing.T) {
 		t.Fatalf("vault grew past its limit: %d", v.Len())
 	}
 }
+
+func TestEvictCleansEmptyStandInMapsAndReverseIndex(t *testing.T) {
+	v := New(testKey, 2)
+	u1 := v.Placeholder("s1", "USERNAME", "aliceuser")
+	p2 := v.Placeholder("s2", "EMAIL", "bob@example.com")
+	_ = p2
+	v.Placeholder("s2", "EMAIL", "carol@example.com") // triggers eviction of oldest half (u1)
+	v.mu.RLock()
+	_, hasS1 := v.standIns["s1"]
+	v.mu.RUnlock()
+	if hasS1 {
+		t.Fatal("empty standIns scope map survived eviction")
+	}
+	if got, created := v.Mint("s1", "USERNAME", "aliceuser"); !created || got != u1 {
+		t.Fatalf("re-mint after eviction = (%q, %v), want (%q, true)", got, created, u1)
+	}
+}
+
+func TestLookupStandInAndHasKindFold(t *testing.T) {
+	v := New(testKey, 0)
+	ip := v.Placeholder("s", "IP", "47.100.12.34")
+	user := v.Placeholder("s", "USERNAME", "garland")
+	if val, low, ok := v.LookupStandIn("s", strings.ToUpper(ip)); !ok || val != "47.100.12.34" || low != ip {
+		t.Fatalf("LookupStandIn IP = (%q, %q, %v)", val, low, ok)
+	}
+	if val, low, ok := v.LookupStandIn("s", strings.ToUpper(user)); !ok || val != "garland" || low != user {
+		t.Fatalf("LookupStandIn USER = (%q, %q, %v)", val, low, ok)
+	}
+	if _, _, ok := v.LookupStandIn("s", "notastandin"); ok {
+		t.Fatal("non-standin resolved")
+	}
+	if _, _, ok := v.LookupStandIn("s", strings.Repeat("a", 30)); ok {
+		t.Fatal("overlong word resolved")
+	}
+	if !v.HasKindFold("ip") || !v.HasKindFold("UserName") || v.HasKindFold("EMAIL") {
+		t.Fatal("HasKindFold mismatch")
+	}
+	v.Placeholder("s", "EMAIL", "a@b.com")
+	if !v.HasKindFold("email") {
+		t.Fatal("HasKindFold failed after minting EMAIL")
+	}
+}

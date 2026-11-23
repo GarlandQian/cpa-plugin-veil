@@ -82,3 +82,43 @@ func TestDuplicateKeys(t *testing.T) {
 		t.Fatalf("All returned %d values", n)
 	}
 }
+
+func TestUnescapeAgreesWithEncodingJSON(t *testing.T) {
+	cases := []string{
+		`{"k":"a\bb\fc\nd\re\tf\"g\\h\/i"}`,
+		`{"k":"bmp:\u0041\u4e2d\u00e9"}`,
+		`{"k":"pair:\uD83D\uDE00"}`,
+		`{"k":"loneHigh:\uD800"}`,
+		`{"k":"loneLow:\uDC00"}`,
+		`{"k":"highThenChar:\uD800x"}`,
+		`{"k":"highThenBMP:\uD800\u0041"}`,
+		`{"k":"highThenHigh:\uD800\uD800"}`,
+		`{"k":"lowThenLow:\uDC00\uDC00"}`,
+		"{\"k\":\"badutf8:\\n\xff\xfe\"}",
+		`{"esc\u0041Key\n":"val\uD83D\uDE00"}`,
+		`{"loneKey\uD800":"val"}`,
+	}
+	for _, src := range cases {
+		doc, err := Parse([]byte(src))
+		if err != nil {
+			t.Fatalf("%q: Parse failed: %v", src, err)
+		}
+		var std map[string]string
+		if err := json.Unmarshal([]byte(src), &std); err != nil {
+			t.Fatalf("%q: json.Unmarshal failed: %v", src, err)
+		}
+		if len(doc.Root.Members) != len(std) {
+			t.Fatalf("%q: member count %d != %d", src, len(doc.Root.Members), len(std))
+		}
+		for _, m := range doc.Root.Members {
+			want, ok := std[m.Key]
+			if !ok {
+				t.Fatalf("%q: key %q missing in std %+v", src, m.Key, std)
+			}
+			got, ok := doc.Text(m.Value)
+			if !ok || got != want {
+				t.Fatalf("%q: Text(%q) = %q (%v), want %q", src, m.Key, got, ok, want)
+			}
+		}
+	}
+}

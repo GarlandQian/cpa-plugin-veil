@@ -35,7 +35,7 @@ const (
 )
 
 var moreRules = []rule{
-	{id: "ssn", kind: KindSSN, cat: "ssn", re: regexp.MustCompile(`\d{3}-\d{2}-\d{4}`), markers: []string{"-"}, bound: alnum + "-", ok: ssnOK},
+	{id: "ssn", kind: KindSSN, cat: "ssn", needsDigit: true, re: regexp.MustCompile(`\d{3}-\d{2}-\d{4}`), markers: []string{"-"}, bound: alnum + "-", ok: ssnOK},
 	{id: "ssn-labelled", kind: KindSSN, cat: "ssn", re: regexp.MustCompile(`(?i:\bssn|\bsocial[ \t]+security(?:[ \t]+(?:number|no\.?|#))?)` + sep + `(?:(?i:is)[ \t]+)?["']?(\d{9}|\d{3} \d{2} \d{4})`),
 		fold: []string{"ssn", "social"}, back: 8, ahead: 80, bound: digits, ok: ssnOK},
 
@@ -44,7 +44,7 @@ var moreRules = []rule{
 			`|(?:护照(?:号码|号)?|護照(?:號碼|号码|番号)?|パスポート(?:番号)?)[ \t]*(?:[:：=][ \t]*)?(?:是[ \t]*|は[ \t]*)?["']?([A-Z0-9]{6,9})`),
 		fold: []string{"passport", "reisepass", "护照", "護照", "パスポート"}, back: 8, ahead: 80},
 
-	{id: "iban", kind: KindIBAN, cat: "iban", re: regexp.MustCompile(`[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}|(?: [A-Z0-9]{4}){2,7}(?: [A-Z0-9]{1,3})?)`), bound: alnum, fix: ibanAt},
+	{id: "iban", kind: KindIBAN, cat: "iban", needsDigit: true, needsUpper: true, re: regexp.MustCompile(`[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}|(?: [A-Z0-9]{4}){2,7}(?: [A-Z0-9]{1,3})?)`), bound: alnum, fix: ibanAt},
 
 	{id: "birthday", kind: KindBirthday, cat: "birthday", bound: digits, ok: dateOK,
 		re: regexp.MustCompile(`(?:(?i:\bdate[ \t]+of[ \t]+birth|\bbirth[ \t_-]?date|\bbirthday|\bdob\b|\bd\.o\.b\.?|\bborn(?:[ \t]+on)?|\bgeburtsdatum|\bgeboren(?:[ \t]+am)?)|生日|出生日期|出生年月日|出生于|出生於|出生|誕生日|生年月日)` +
@@ -53,7 +53,7 @@ var moreRules = []rule{
 			`|` + months + `[ \t]+\d{1,2}(?:st|nd|rd|th)?,?[ \t]+\d{4}|\d{1,2}(?:st|nd|rd|th)?[ \t]+` + months + `,?[ \t]+\d{4})`),
 		fold: []string{"birth", "dob", "d.o.b", "born", "geburt", "geboren", "生日", "出生", "誕生日", "生年月日"}, back: 16, ahead: 80},
 
-	{id: "mac", kind: KindMAC, cat: "mac", re: regexp.MustCompile(`[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}`), bound: alnum + ":-", ok: macOK},
+	{id: "mac", kind: KindMAC, cat: "mac", markers: []string{":", "-"}, re: regexp.MustCompile(`[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}`), bound: alnum + ":-", ok: macOK},
 
 	{id: "serial", kind: KindSerial, cat: "serial", anyGroup: true, bound: alnum + "-", ok: serialOK,
 		re: regexp.MustCompile(`(?i:\bserial[ \t_-]?(?:number|num|no\.?|#)?|\bs/n|\bsn)(?:[ \t]*\([^)\n]{1,20}\))?["']?[ \t]*[:#=：][ \t]*["']?([A-Za-z0-9][A-Za-z0-9-]{4,39})` +
@@ -110,15 +110,36 @@ var bucketHosts = []string{"amazonaws.com", "googleapis.com", "cloud.google.com"
 	"cloudflarestorage.com", "digitaloceanspaces.com", "myhuaweicloud.com", "volces.com"}
 
 func ssnOK(v string) bool {
-	d := strings.NewReplacer("-", "", " ", "").Replace(v)
-	if len(d) != 9 || d[:3] == "000" || d[:3] == "666" || d[0] == '9' || d[3:5] == "00" || d[5:] == "0000" {
+	var d [9]byte
+	n := 0
+	for i := 0; i < len(v); i++ {
+		if v[i] == '-' || v[i] == ' ' {
+			continue
+		}
+		if n >= 9 {
+			return false
+		}
+		d[n] = v[i]
+		n++
+	}
+	if n != 9 {
 		return false
 	}
-	switch d {
+	s := string(d[:])
+	if s[:3] == "000" || s[:3] == "666" || s[0] == '9' || s[3:5] == "00" || s[5:] == "0000" {
+		return false
+	}
+	switch s {
 	case "123456789", "078051120", "219099999":
 		return false
 	}
-	return strings.Trim(d, d[:1]) != ""
+	first := d[0]
+	for i := 1; i < 9; i++ {
+		if d[i] != first {
+			return true
+		}
+	}
+	return false
 }
 
 func passportOK(v string) bool {

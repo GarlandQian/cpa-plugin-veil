@@ -86,8 +86,10 @@ type trip struct {
 
 // Pass is one time the Host hands Veil a request to mask.
 type Pass struct {
-	trip *trip // nil for a call that named no request
-	came [sha256.Size]byte
+	trip    *trip // nil for a call that named no request
+	body    []byte
+	came    [sha256.Size]byte
+	hasCame bool
 }
 
 // Pass tells of one time the Host hands Veil a request to mask. One before the
@@ -108,7 +110,15 @@ func (p *Pass) Left(body []byte) bool {
 	if r == nil {
 		return false
 	}
+	r.mu.Lock()
+	empty := len(r.left) == 0
+	r.mu.Unlock()
+	if empty {
+		p.body = body
+		return false
+	}
 	p.came = sha256.Sum256(body)
+	p.hasCame = true
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Contains(r.left, p.came)
@@ -121,9 +131,14 @@ func (p *Pass) Leave(masked []byte) {
 	if r == nil {
 		return
 	}
-	sum := p.came
-	if masked != nil {
+	var sum [sha256.Size]byte
+	switch {
+	case masked != nil:
 		sum = sha256.Sum256(masked)
+	case p.hasCame:
+		sum = p.came
+	default:
+		sum = sha256.Sum256(p.body)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

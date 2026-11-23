@@ -83,3 +83,22 @@ func TestDetectCacheReturnsCopies(t *testing.T) {
 		t.Fatalf("cache returned a mutated entry: %+v", second)
 	}
 }
+
+func TestRulePrefilterMatchesFullScan(t *testing.T) {
+	d, err := newFromPath(gitleaksRules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := func(cat string) bool { return true }
+	for _, gen := range []func() []bulkCase{genRealSecrets, genCloudSecrets, genConfigFragments, genCodeSnippets, genLogLines, genCommandLines, genAdversarial, genMultilingual} {
+		for _, c := range gen() {
+			var buf [64]bool
+			flagged, hasDigit, hasUpper := d.prefilter.scan(c.input, buf[:0])
+			got := runRules(c.input, d.rules, on, flagged, hasDigit, hasUpper)
+			want := runRules(c.input, d.rules, on, nil, true, true)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s (%q): prefiltered %+v != full %+v", c.desc, c.input, got, want)
+			}
+		}
+	}
+}
