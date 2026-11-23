@@ -39,6 +39,10 @@ type rule struct {
 	back, ahead int
 	// cat is the Category that turns the rule on
 	cat string
+	// needsDigit / needsUpper gate pattern matching when a single prefilter
+	// scan sees no digits or no ASCII uppercase letters in text.
+	needsDigit bool
+	needsUpper bool
 	// anyGroup takes the first group that matched, for a pattern with a
 	// group in each of its alternatives
 	anyGroup bool
@@ -50,7 +54,9 @@ type rule struct {
 }
 
 // runRules returns the spans of the rules whose Category is on.
-func runRules(s string, rules []rule, on func(cat string) bool) []span {
+// When flagged is non-nil, rules[i] is only attempted if flagged[i] is true
+// and any needsDigit/needsUpper guard holds.
+func runRules(s string, rules []rule, on func(cat string) bool, flagged []bool, hasDigit, hasUpper bool) []span {
 	var found, split []span
 	lower := ""
 	for i := range rules {
@@ -58,15 +64,25 @@ func runRules(s string, rules []rule, on func(cat string) bool) []span {
 		if !on(r.cat) {
 			continue
 		}
+		if flagged != nil {
+			if !flagged[i] {
+				continue
+			}
+			if r.needsDigit && !hasDigit || r.needsUpper && !hasUpper {
+				continue
+			}
+		}
 		if len(r.markers) > 0 && !containsAny(s, r.markers) {
 			continue
 		}
 		if len(r.fold) > 0 {
-			if lower == "" {
-				lower = lowerASCII(s)
-			}
-			if !containsAny(lower, r.fold) {
-				continue
+			if flagged == nil || r.ahead > 0 {
+				if lower == "" {
+					lower = lowerASCII(s)
+				}
+				if flagged == nil && !containsAny(lower, r.fold) {
+					continue
+				}
 			}
 		}
 		for _, m := range r.matches(s, lower) {

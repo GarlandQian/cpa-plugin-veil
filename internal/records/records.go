@@ -362,12 +362,14 @@ func (s *Store) run() {
 
 // keep puts r in memory and, with a directory, on disk.
 func (s *Store) keep(r Record) {
-	s.ring = append(s.ring, r)
+	if len(s.ring) < keepRecords {
+		s.ring = append(s.ring, r)
+	} else {
+		copy(s.ring, s.ring[1:])
+		s.ring[keepRecords-1] = r
+	}
 	if n := len(s.ring); n > keepSnips {
 		s.ring[n-keepSnips-1].Snips = nil
-	}
-	if len(s.ring) > keepRecords {
-		s.ring = append(s.ring[:0:0], s.ring[len(s.ring)-keepRecords:]...)
 	}
 	if s.dir != "" {
 		s.write(r)

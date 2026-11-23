@@ -116,6 +116,8 @@ type abiResponseInterceptRequest struct {
 	RequestHeaders http.Header
 	Body           []byte
 	HostCallbackID string `json:"host_callback_id,omitempty"`
+	scope          string
+	hasScope       bool
 }
 
 type abiStreamChunkInterceptRequest struct {
@@ -124,6 +126,8 @@ type abiStreamChunkInterceptRequest struct {
 	Body           []byte
 	ChunkIndex     int
 	HostCallbackID string `json:"host_callback_id,omitempty"`
+	scope          string
+	hasScope       bool
 }
 
 // abiRequestCompletion is the Host's word that it is done with a request,
@@ -292,7 +296,7 @@ func VeilPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t, res
 	// as it does any call it cannot read.
 	var requestBytes []byte
 	if request != nil && requestLen > 0 && requestLen <= maxCGoBytesLen {
-		requestBytes = C.GoBytes(unsafe.Pointer(request), C.int(requestLen))
+		requestBytes = unsafe.Slice((*byte)(unsafe.Pointer(request)), int(requestLen))
 	}
 	writeABIResponse(response, answerHost(context.Background(), C.GoString(method), requestBytes))
 	return 0
@@ -371,12 +375,13 @@ func newABIRegistration(metadata pluginapi.Metadata, hostSchema uint32) abiRegis
 	}
 }
 
+type abiOKResponse struct {
+	OK     bool `json:"ok"`
+	Result any  `json:"result"`
+}
+
 func abiOKEnvelope(v any) ([]byte, error) {
-	raw, errMarshal := json.Marshal(v)
-	if errMarshal != nil {
-		return nil, errMarshal
-	}
-	return json.Marshal(abiEnvelope{OK: true, Result: raw})
+	return json.Marshal(abiOKResponse{OK: true, Result: v})
 }
 
 func abiErrorEnvelope(code, message string) []byte {

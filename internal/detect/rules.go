@@ -42,7 +42,7 @@ var contextRules = []rule{
 		re: regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s:@/?#"'<>]*:([^\s@/?#"'<>]{3,})@`)},
 	// password = …, API_KEY: "…", as .env files and configs have them
 	{id: "named-secret", kind: KindSecret, cat: catSecrets, markers: secretNames.markers(), ok: secretValue, at: fieldAt,
-		re: regexp.MustCompile(`(?i)[A-Za-z0-9_.-]*(?:` + secretNames.pattern() + `)[A-Za-z0-9_.-]*` + quote + `[ \t]*[:=][ \t]*` + quote + `(` + secretCh + `{8,})`)},
+		re: regexp.MustCompile(`[A-Za-z0-9_.-]*(?:(?i:` + secretNames.pattern() + `))[A-Za-z0-9_.-]*` + quote + `[ \t]*[:=][ \t]*` + quote + `(` + secretCh + `{8,})`)},
 	// an env var's name says what it holds in the upper case: a
 	// SERVICE_X_KEY, a DB_PASS; in the lower case a name ending in key is
 	// code's (a sort key, a cache key)
@@ -55,23 +55,23 @@ var contextRules = []rule{
 	// a field called key and nothing more: "key": "oc_sk_…"; only a long
 	// value of letters and digits both, since code calls anything a key
 	{id: "key-field", kind: KindSecret, cat: catSecrets, markers: fieldNames{{"key", "key"}}.markers(), ok: secretValue, at: fieldAt,
-		re: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.-])` + quote + `key` + quote + `[ \t]*[:=][ \t]*` + quote + `(` + secretCh + `{16,})`)},
+		re: regexp.MustCompile(`(?:^|[^A-Za-z0-9_.-])` + quote + `(?i:key)` + quote + `[ \t]*[:=][ \t]*` + quote + `(` + secretCh + `{16,})`)},
 	// a password after its name in Chinese, Japanese or Korean: 密码：786kih
 	{id: "cjk-password", kind: KindPassword, cat: catSecrets, re: cjkNamed(cjkPasswordNames), fold: lowerAll(cjkPasswordNames), back: 64, ahead: 100, ok: notAVariable},
 	// a key, a secret or a token after its name the same way: 密钥为 …
 	{id: "cjk-secret", kind: KindSecret, cat: catSecrets, re: cjkNamed(cjkKeyNames), fold: lowerAll(cjkKeyNames), back: 64, ahead: 100, at: keyAt},
 	// an English name for one before 为, 為, 是 or ：: apikey 为 …
 	{id: "copula-secret", kind: KindSecret, cat: catSecrets, fold: cjkCopulas, back: 24, ahead: 260, at: keyAt,
-		re: regexp.MustCompile(`(?i)(?:` + secretNames.pattern() + `|pwd|api[ ]key|access[ ]key|secret[ ]key|key|\bpin(?:[ ]?code)?)` + quote +
+		re: regexp.MustCompile(`(?:(?i:` + secretNames.pattern() + `|pwd|api[ ]key|access[ ]key|secret[ ]key|key|\bpin(?:[ ]?code)?))` + quote +
 			`[ \t]*(?:[为為是][ \t]*[:：]?|：)[ \t]*(?:\\?["'“「])?(` + secretCh + `{3,}[A-Za-z0-9_\-/+=~!@#%^&*])`)},
 
 	{id: "email", kind: KindEmail, cat: catPersonal, markers: []string{"@"}, bound: alnum + "%+-", fix: emailFix, at: emailAt,
 		re: regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`)},
-	{id: "id-card-cn", kind: KindIDCard, cat: catPersonal, bound: alnum, ok: chineseID,
+	{id: "id-card-cn", kind: KindIDCard, cat: catPersonal, needsDigit: true, bound: alnum, ok: chineseID,
 		re: regexp.MustCompile(`[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`)},
-	{id: "phone-cn", kind: KindPhone, cat: catPersonal, bound: alnum, at: phoneAt,
+	{id: "phone-cn", kind: KindPhone, cat: catPersonal, needsDigit: true, bound: alnum, at: phoneAt,
 		re: regexp.MustCompile(`(?:\+?86[- ]?)?1[3-9]\d{9}`)},
-	{id: "bank-card", kind: KindBankCard, cat: catPersonal, bound: alnum, ok: luhn,
+	{id: "bank-card", kind: KindBankCard, cat: catPersonal, needsDigit: true, bound: alnum, ok: luhn,
 		re: regexp.MustCompile(`[3-6]\d{3}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?`)},
 }
 
@@ -102,7 +102,7 @@ func lowerAll(names []string) []string {
 // cjkNamed is a value after one of names: after ：, :, =, 为, 為, 是, は
 // or 는, quoted or not, or after nothing but a space.
 func cjkNamed(names []string) *regexp.Regexp {
-	return regexp.MustCompile(`(?i)(?:` + strings.Join(names, "|") + `)[ \t]*(?:[:：=][ \t]*|[为為是][ \t]*[:：]?[ \t]*|は[ \t]*|는[ \t]*)?(?:\\?["'“「])?(` + secretCh + `{3,63}[A-Za-z0-9_\-/+=~!@#%^&*])`)
+	return regexp.MustCompile(`(?:(?i:` + strings.Join(names, "|") + `))[ \t]*(?:[:：=][ \t]*|[为為是][ \t]*[:：]?[ \t]*|は[ \t]*|는[ \t]*)?(?:\\?["'“「])?(` + secretCh + `{3,63}[A-Za-z0-9_\-/+=~!@#%^&*])`)
 }
 
 // fieldNames are what a field that holds a secret is called: a pattern for
@@ -406,7 +406,7 @@ func notAPlainKey(s string, a, b int) bool {
 }
 
 func namedSecretAt(s string, a, b int) bool {
-	return notAPlainKey(s, a, b) && notCode(s, a, b) && fieldAt(s, a, b)
+	return notAPlainKey(s, a, b) && fieldAt(s, a, b)
 }
 
 // realEmail is whether v, matched as an address, is someone's: not git@,
@@ -509,34 +509,33 @@ func fileHost(host string) bool {
 
 // chineseID checks a mainland ID number's check digit.
 func chineseID(v string) bool {
-	w := []int{7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2}
+	w := [17]int{7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2}
 	sum := 0
 	for i := 0; i < 17; i++ {
 		sum += int(v[i]-'0') * w[i]
 	}
-	return strings.ToUpper(v[17:]) == string("10X98765432"[sum%11])
+	want := "10X98765432"[sum%11]
+	last := v[17]
+	return last == want || (want == 'X' && last == 'x')
 }
 
 // luhn checks a card number of 15 to 19 digits.
 func luhn(v string) bool {
-	var ds []int
-	for _, r := range v {
-		if r >= '0' && r <= '9' {
-			ds = append(ds, int(r-'0'))
-		}
-	}
-	if len(ds) < 15 || len(ds) > 19 {
-		return false
-	}
 	sum := 0
-	for i := range ds {
-		d := ds[len(ds)-1-i]
-		if i%2 == 1 {
+	count := 0
+	for i := len(v) - 1; i >= 0; i-- {
+		c := v[i]
+		if c < '0' || c > '9' {
+			continue
+		}
+		d := int(c - '0')
+		if count%2 == 1 {
 			if d *= 2; d > 9 {
 				d -= 9
 			}
 		}
 		sum += d
+		count++
 	}
-	return sum%10 == 0
+	return count >= 15 && count <= 19 && sum%10 == 0
 }

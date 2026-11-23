@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"strings"
+	"unsafe"
 )
 
 // DefaultScope is the Caller scope of requests whose client identity Veil
@@ -16,21 +17,29 @@ const DefaultScope = ""
 // key, taken from the first of Authorization: Bearer, x-api-key and
 // x-goog-api-key that is set. The key itself is never kept.
 func ScopeOf(headers http.Header) string {
+	return ScopeFromValues(headers.Get("Authorization"), headers.Get("X-Api-Key"), headers.Get("X-Goog-Api-Key"))
+}
+
+// ScopeFromValues computes the Caller scope directly from the raw Authorization,
+// X-Api-Key, and X-Goog-Api-Key header values without requiring an http.Header map.
+func ScopeFromValues(auth, xAPIKey, xGoogAPIKey string) string {
 	key := ""
-	if auth := strings.TrimSpace(headers.Get("Authorization")); auth != "" {
+	if auth = strings.TrimSpace(auth); auth != "" {
 		if scheme, token, ok := strings.Cut(auth, " "); ok && strings.EqualFold(scheme, "Bearer") {
 			key = strings.TrimSpace(token)
 		}
 	}
-	for _, name := range []string{"X-Api-Key", "X-Goog-Api-Key"} {
-		if key != "" {
-			break
-		}
-		key = strings.TrimSpace(headers.Get(name))
+	if key == "" {
+		key = strings.TrimSpace(xAPIKey)
+	}
+	if key == "" {
+		key = strings.TrimSpace(xGoogAPIKey)
 	}
 	if key == "" {
 		return DefaultScope
 	}
-	sum := sha256.Sum256([]byte(key))
-	return hex.EncodeToString(sum[:])
+	sum := sha256.Sum256(unsafe.Slice(unsafe.StringData(key), len(key)))
+	var buf [sha256.Size * 2]byte
+	hex.Encode(buf[:], sum[:])
+	return string(buf[:])
 }

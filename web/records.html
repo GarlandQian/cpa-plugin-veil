@@ -605,7 +605,7 @@
   function t(key, vars) {
     var s = (STR[lang] && STR[lang][key]) || STR.zh[key] || key;
     if (vars === undefined) return s;
-    if (typeof vars !== "object") vars = { n: vars };
+    if (!vars || typeof vars !== "object") vars = { n: vars };
     // {s} is English's plural ending for {n}.
     vars.s = String(vars.n) === "1" ? "" : "s";
     return s.replace(/\{(\w+)\}/g, function (m, name) { return vars[name] !== undefined ? vars[name] : m; });
@@ -638,6 +638,11 @@
     byId("detailPrev").title = t("newerRequest"); byId("detailPrev").setAttribute("aria-label", t("newerRequest"));
     byId("detailNext").title = t("olderRequest"); byId("detailNext").setAttribute("aria-label", t("olderRequest"));
     byId("previewText").setAttribute("aria-label", t("previewTitle"));
+    byId("fKind").setAttribute("aria-label", t("allKinds"));
+    byId("fCaller").setAttribute("aria-label", t("allCallers"));
+    byId("fModel").setAttribute("aria-label", t("allModels"));
+    byId("fAction").setAttribute("aria-label", t("allActions"));
+    byId("days").setAttribute("aria-label", t("overviewHint"));
     if (state.ready) { renderAll(); drawDetail(); }
   }
 
@@ -899,19 +904,22 @@
     var box = el("span");
     var text = oneLine ? snip.replace(/\s+/g, " ").trim() : snip.replace(/\n{3,}/g, "\n\n");
     var tokens = Object.keys(known).sort(function (a, b) { return b.length - a.length; });
-    var rest = text;
-    while (rest.length) {
+    var pos = 0, len = text.length;
+    while (pos < len) {
       var best = -1, which = "", kind = "";
-      tokens.forEach(function (p) { var i = rest.indexOf(p); if (i >= 0 && (best < 0 || i < best)) { best = i; which = p; kind = known[p].kind; } });
-      PLACEHOLDER.lastIndex = 0;
-      var m = PLACEHOLDER.exec(rest);
+      for (var ti = 0; ti < tokens.length; ti++) {
+        var p = tokens[ti], i = text.indexOf(p, pos);
+        if (i >= 0 && (best < 0 || i < best)) { best = i; which = p; kind = known[p].kind; }
+      }
+      PLACEHOLDER.lastIndex = pos;
+      var m = PLACEHOLDER.exec(text);
       if (m && (best < 0 || m.index < best)) { best = m.index; which = m[0]; kind = m[1]; }
-      if (best < 0) { box.appendChild(document.createTextNode(rest)); break; }
-      box.appendChild(document.createTextNode(rest.slice(0, best)));
+      if (best < 0) { box.appendChild(document.createTextNode(text.slice(pos))); break; }
+      if (best > pos) box.appendChild(document.createTextNode(text.slice(pos, best)));
       var standIn = which.indexOf("{{") !== 0;
       var revealed = originals && Object.prototype.hasOwnProperty.call(originals, which);
       box.appendChild(el("span", { class: "ph " + kindGroup(kind) + (revealed ? " original" : ""), "data-p": which, title: kindName(kind) + (standIn ? "\n" + t("standIn") : "") }, revealed ? originals[which] : which));
-      rest = rest.slice(best + which.length);
+      pos = best + which.length;
     }
     return box;
   }
@@ -1105,9 +1113,12 @@
     byId("fStopped").checked = false;
     loadRecords(true);
   }
+  function refreshAges() {
+    each("#recordsList .rec-date[data-time]", function (node) { node.textContent = ago(node.getAttribute("data-time")); });
+  }
   function renderRecords() {
     var signature = JSON.stringify([lang, state.records, state.more, state.recordsLoading, state.recordsError, query(), state.summary && state.summary.enabled]);
-    if (state.recordsRendered === signature) { renderPending(); return; }
+    if (state.recordsRendered === signature) { refreshAges(); renderPending(); return; }
     state.recordsRendered = signature;
     var active = document.activeElement;
     var focusedKey = active && active.classList.contains("rec") ? active.getAttribute("data-key") : null;
@@ -1129,7 +1140,7 @@
     state.records.forEach(function (r) {
       var open = function () { openDetail(r.key); };
       list.appendChild(el("div", { class: "rec", "data-key": String(r.key), role: "button", tabindex: "0", onclick: open, onkeydown: function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } } },
-        el("div", { class: "rec-clock" }, el("div", { class: "rec-time", title: when(r.time), text: new Date(r.time).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit", second: "2-digit" }) }), el("div", { class: "rec-date", text: ago(r.time) })),
+        el("div", { class: "rec-clock" }, el("div", { class: "rec-time", title: when(r.time), text: new Date(r.time).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit", second: "2-digit" }) }), el("div", { class: "rec-date", "data-time": r.time, text: ago(r.time) })),
         el("div", { class: "rec-main" }, el("div", { class: "rec-who ellipsis", text: callerName(r.caller) }), el("div", { class: "rec-model ellipsis", text: r.model || "—" }), r.glimpse ? el("div", { class: "rec-glimpse ellipsis" }, context(r.glimpse, valuesOf(r), true)) : null, el("div", { class: "rec-inline-state" }, recordState(r))),
         el("div", { class: "rec-values" }, kindTags(r)), el("div", { class: "response-col" }, recordState(r)), el("div", { class: "rec-chevron" }, icon("right"))));
     });
@@ -1381,12 +1392,15 @@
   }
   byId("detailPrev").addEventListener("click", function () { besideRecord(-1); });
   byId("detailNext").addEventListener("click", function () { besideRecord(1); });
-  document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeDetail(); });
+  document.addEventListener("keydown", function (e) { if (detail && e.key === "Escape") closeDetail(); });
   window.addEventListener("pagehide", closeDetail);
 
   // ---- preview ----------------------------------------------------------------------
-  byId("previewRun").addEventListener("click", function () {
+  function runPreview() {
+    var btn = byId("previewRun");
+    if (btn.disabled) return;
     var text = byId("previewText").value;
+    btn.disabled = true;
     call("preview", null, { text: text }).then(function (r) {
       var out = clear(byId("previewOut"));
       if (r.truncated) out.appendChild(el("div", { class: "notice", text: t("truncated") }));
@@ -1402,8 +1416,10 @@
           el("div", { class: "muted small", style: "margin-top:2px", text: hint(h) + " · " + t("times", fmt(h.n)) }),
           line(t("vWhy"), el("span", null, el("b", { text: rule[0] }), lang === "zh" ? "：" : ": ", rule[1]))));
       });
-    }).catch(failed);
-  });
+    }).catch(failed).then(function () { btn.disabled = false; });
+  }
+  byId("previewRun").addEventListener("click", runPreview);
+  byId("previewText").addEventListener("keydown", function (e) { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); runPreview(); } });
 
   // ---- refresh, clear ---------------------------------------------------------------
   // Live updates reuse the authenticated record API. They pause offscreen,

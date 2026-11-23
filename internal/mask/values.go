@@ -81,8 +81,10 @@ func newValueSet() *valueSet {
 
 // addField adds the values of one field: text masked at spans, each going as
 // reps[i]. fresh are the Placeholders minted for the first time by this
-// request. With snips, a Value first met here takes the text around it.
-func (vs *valueSet) addField(text, path string, spans []span, reps []string, action func(string) Action, fresh map[string]bool, snips bool) {
+// request. With snips, a Value first met here takes the text around it; if
+// safe and offsets are already provided (when no span was warned), snip
+// slices directly into safe without rebuilding the string.
+func (vs *valueSet) addField(text, path string, spans []span, reps []string, action func(string) Action, fresh map[string]bool, snips bool, safe string, offsets [][2]int) {
 	var wanted []int // the spans a Snip is cut around
 	for i, s := range spans {
 		p := reps[i]
@@ -114,22 +116,25 @@ func (vs *valueSet) addField(text, path string, spans []span, reps []string, act
 	if len(wanted) == 0 {
 		return
 	}
-	// The text with every span in its Placeholder, so a Snip never holds a
-	// value, not even one the warn Action sent as written.
-	var b strings.Builder
-	at := make([][2]int, len(spans))
-	prev := 0
-	for i, s := range spans {
-		b.WriteString(text[prev:s.start])
-		at[i][0] = b.Len()
-		b.WriteString(reps[i])
-		at[i][1] = b.Len()
-		prev = s.end
+	if safe == "" || len(offsets) != len(spans) {
+		// The text with every span in its Placeholder, so a Snip never holds a
+		// value, not even one the warn Action sent as written.
+		var b strings.Builder
+		b.Grow(len(text) + len(spans)*16)
+		offsets = make([][2]int, len(spans))
+		prev := 0
+		for i, s := range spans {
+			b.WriteString(text[prev:s.start])
+			offsets[i][0] = b.Len()
+			b.WriteString(reps[i])
+			offsets[i][1] = b.Len()
+			prev = s.end
+		}
+		b.WriteString(text[prev:])
+		safe = b.String()
 	}
-	b.WriteString(text[prev:])
-	safe := b.String()
 	for _, i := range wanted {
-		vs.list[vs.at[reps[i]]].Snip = snip(safe, at[i][0], at[i][1])
+		vs.list[vs.at[reps[i]]].Snip = snip(safe, offsets[i][0], offsets[i][1])
 	}
 }
 
@@ -184,6 +189,6 @@ func (m *Masker) Preview(text string) (string, []Value) {
 	}
 	b.WriteString(text[prev:])
 	values := newValueSet()
-	values.addField(text, "", hits, reps, m.action, nil, false)
+	values.addField(text, "", hits, reps, m.action, nil, false, "", nil)
 	return b.String(), values.list
 }

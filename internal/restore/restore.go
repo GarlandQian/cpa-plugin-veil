@@ -58,12 +58,12 @@ func (r *Restorer) standIns(scope, text string, escape bool, t *Tally) (string, 
 	}
 	changed := false
 	out := standInWord.ReplaceAllStringFunc(text, func(word string) string {
-		value, ok := r.vault.Lookup(scope, strings.ToLower(word))
-		if !ok || !r.vault.IsStandIn(scope, word) {
+		value, lower, ok := r.vault.LookupStandIn(scope, word)
+		if !ok {
 			return word
 		}
 		changed = true
-		t.back(strings.ToLower(word))
+		t.back(lower)
 		if escape {
 			quoted := jsontree.AppendString(nil, value)
 			return string(quoted[1 : len(quoted)-1])
@@ -71,6 +71,27 @@ func (r *Restorer) standIns(scope, text string, escape bool, t *Tally) (string, 
 		return value
 	})
 	return out, changed
+}
+
+// isCanonicalPlaceholder checks if s is already formatted as {{UPPER_lower}}
+// without spaces inside braces, avoiding allocations on the common exact match.
+func isCanonicalPlaceholder(s, rawKind, rawHash string) bool {
+	if len(s) < 4 || s[0] != '{' || s[1] != '{' || s[len(s)-2] != '}' || s[len(s)-1] != '}' {
+		return false
+	}
+	for i := 0; i < len(rawKind); i++ {
+		c := rawKind[i]
+		if c >= 'a' && c <= 'z' {
+			return false
+		}
+	}
+	for i := 0; i < len(rawHash); i++ {
+		c := rawHash[i]
+		if c >= 'A' && c <= 'Z' {
+			return false
+		}
+	}
+	return 2+len(rawKind)+1+len(rawHash)+2 == len(s)
 }
 
 // placeholders restores the Placeholders of scope in text.
@@ -93,9 +114,20 @@ func (r *Restorer) placeholders(scope, text string, escape bool, t *Tally) (stri
 		if (text[start] != '{' && start > 0 && isWord(text[start-1])) || (text[end-1] != '}' && end < len(text) && isWord(text[end])) {
 			continue
 		}
-		kind := strings.ToUpper(text[m[2]:m[3]])
-		hash := strings.ToLower(text[m[4]:m[5]])
-		placeholder := "{{" + kind + "_" + hash + "}}"
+		rawKind := text[m[2]:m[3]]
+		rawHash := text[m[4]:m[5]]
+		braced := text[start] == '{' && text[end-1] == '}'
+		if !braced && !r.vault.HasKindFold(rawKind) {
+			continue
+		}
+		var placeholder, kind string
+		if isCanonicalPlaceholder(text[start:end], rawKind, rawHash) {
+			placeholder = text[start:end]
+			kind = rawKind
+		} else {
+			kind = strings.ToUpper(rawKind)
+			placeholder = "{{" + kind + "_" + strings.ToLower(rawHash) + "}}"
+		}
 		value, ok := r.vault.Lookup(scope, placeholder)
 		if !ok {
 			// Written as Veil writes one, of a Kind Veil masks, yet not held:

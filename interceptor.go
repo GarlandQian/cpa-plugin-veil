@@ -41,12 +41,13 @@ type veilPlugin struct {
 // produces no hits, and all the Passes keep one Masking record.
 func (p *veilPlugin) interceptRequest(ctx context.Context, req abiRequestInterceptRequest, beforeAuth bool) (resp abiRequestInterceptResponse) {
 	start := time.Now()
+	scope := vault.ScopeOf(req.Headers)
 	var pass *roundtrip.Pass
 	keep := func(report mask.Report, stopped string) {
 		if pass == nil {
-			pass = p.passOf(req, false)
+			pass = p.trips.Pass(scope, req.RequestID, false)
 		}
-		pass.Keep(p.records, recordOf(req, report, stopped, start))
+		pass.Keep(p.records, recordOf(scope, req, report, stopped, start))
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -58,7 +59,7 @@ func (p *veilPlugin) interceptRequest(ctx context.Context, req abiRequestInterce
 	if len(req.Body) == 0 {
 		return resp
 	}
-	pass = p.passOf(req, beforeAuth)
+	pass = p.trips.Pass(scope, req.RequestID, beforeAuth)
 	if p.hostTooOld != "" {
 		// A Host without Terminate hands the emptied body to the next Pass,
 		// which has nothing left to stop.
@@ -74,7 +75,6 @@ func (p *veilPlugin) interceptRequest(ctx context.Context, req abiRequestInterce
 		return resp
 	}
 
-	scope := vault.ScopeOf(req.Headers)
 	masked, report, err := p.masker.Mask(scope, req.Body)
 	if err != nil {
 		stopped := records.StoppedError
@@ -116,24 +116,19 @@ func (p *veilPlugin) interceptRequest(ctx context.Context, req abiRequestInterce
 	return resp
 }
 
-// passOf is the Pass a request hook's call is, in the Round trip of its
-// request.
-func (p *veilPlugin) passOf(req abiRequestInterceptRequest, beforeAuth bool) *roundtrip.Pass {
-	return p.trips.Pass(vault.ScopeOf(req.Headers), req.RequestID, beforeAuth)
-}
-
 // keepStopped keeps a Masking record of a request stopped before Veil could
 // look at it.
 func (p *veilPlugin) keepStopped(req abiRequestInterceptRequest, start time.Time) {
-	p.passOf(req, false).Keep(p.records, recordOf(req, mask.Report{}, records.StoppedError, start))
+	scope := vault.ScopeOf(req.Headers)
+	p.trips.Pass(scope, req.RequestID, false).Keep(p.records, recordOf(scope, req, mask.Report{}, records.StoppedError, start))
 }
 
 // recordOf is what a Masking record says of one Pass: the values it found,
 // and why it stopped the request, if it did.
-func recordOf(req abiRequestInterceptRequest, report mask.Report, stopped string, start time.Time) records.Record {
+func recordOf(scope string, req abiRequestInterceptRequest, report mask.Report, stopped string, start time.Time) records.Record {
 	r := records.Record{
 		Time:    start,
-		Caller:  vault.ScopeOf(req.Headers),
+		Caller:  scope,
 		Model:   req.Model,
 		Format:  req.SourceFormat,
 		Stopped: stopped,
@@ -186,7 +181,11 @@ func (p *veilPlugin) interceptResponse(ctx context.Context, req abiResponseInter
 	if len(req.Body) == 0 {
 		return resp
 	}
-	resp.Body = p.trips.Respond(vault.ScopeOf(req.RequestHeaders), req.RequestID, req.Body)
+	scope := req.scope
+	if !req.hasScope {
+		scope = vault.ScopeOf(req.RequestHeaders)
+	}
+	resp.Body = p.trips.Respond(scope, req.RequestID, req.Body)
 	return resp
 }
 
@@ -199,7 +198,10 @@ func (p *veilPlugin) interceptStreamChunk(ctx context.Context, req abiStreamChun
 			pluginLog(ctx, logLevelError, fmt.Sprintf("veil failed to restore a stream chunk: %v", r), nil)
 		}
 	}()
-	scope := vault.ScopeOf(req.RequestHeaders)
+	scope := req.scope
+	if !req.hasScope {
+		scope = vault.ScopeOf(req.RequestHeaders)
+	}
 	if req.ChunkIndex == pluginapi.StreamChunkHeaderInitIndex {
 		p.trips.Open(scope, req.RequestID)
 		return resp

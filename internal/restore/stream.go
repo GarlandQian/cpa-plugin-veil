@@ -64,7 +64,7 @@ func (s *Stream) Chunk(chunk []byte) (out []byte, done bool) {
 	if s.hold && s.eventLine == nil {
 		if t := bytes.TrimSpace(chunk); len(t) > 0 && t[0] == '{' {
 			if ev := s.parse(t, ""); ev.doc != nil {
-				return s.bare(ev, chunk)
+				return s.bare(&ev, chunk)
 			}
 		}
 	}
@@ -143,11 +143,11 @@ func (s *Stream) event(b *bytes.Buffer, eventLine, payload, ending []byte) bool 
 		return false
 	}
 
-	if eventLine, data, ok := s.settle(ev); ok {
+	if eventLine, data, ok := s.settle(&ev); ok {
 		s.render(b, eventLine, data)
 	}
 
-	r := s.restore(ev, !isFinal(ev.doc, ev.typ))
+	r := s.restore(&ev, !isFinal(ev.doc, ev.typ))
 	if len(r.tails) > 0 {
 		s.held = &heldEvent{eventLine: eventLine, full: r.full, cut: r.cut, tails: r.tails, fullTally: r.fullTally, cutTally: r.cutTally}
 		s.swallowBlank = true
@@ -172,7 +172,7 @@ func (s *Stream) event(b *bytes.Buffer, eventLine, payload, ending []byte) bool 
 // "<held>\n\ndata: <next>", which the handler's framing turns into two
 // events. Their stream ends after an event with a finish reason, which is
 // never held, so nothing held is left when it does.
-func (s *Stream) bare(ev streamEvent, chunk []byte) ([]byte, bool) {
+func (s *Stream) bare(ev *streamEvent, chunk []byte) ([]byte, bool) {
 	var payloads [][]byte
 	if _, data, ok := s.settle(ev); ok {
 		payloads = append(payloads, data)
@@ -199,7 +199,7 @@ func (s *Stream) bare(ev streamEvent, chunk []byte) ([]byte, bool) {
 // settle decides the held event, if any, now the next event ev is here. If ev
 // continues every field held, the held event goes out without its tails and
 // ev takes them; if not, it goes out as it came. It returns what to write.
-func (s *Stream) settle(ev streamEvent) (eventLine, data []byte, ok bool) {
+func (s *Stream) settle(ev *streamEvent) (eventLine, data []byte, ok bool) {
 	held := s.held
 	if held == nil {
 		return nil, nil, false
@@ -213,7 +213,14 @@ func (s *Stream) settle(ev streamEvent) (eventLine, data []byte, ok bool) {
 	}
 	s.tally.Add(held.cutTally)
 	for ctx, tail := range held.tails {
-		ev.byCtx[ctx].Text = tail + ev.byCtx[ctx].Text
+		f := ev.byCtx[ctx]
+		if ev.prepended == nil {
+			ev.prepended = map[*fields.Field]string{}
+		}
+		if _, saved := ev.prepended[f]; !saved {
+			ev.prepended[f] = f.Text
+		}
+		f.Text = tail + f.Text
 	}
 	return held.eventLine, held.cut, true
 }
@@ -272,10 +279,12 @@ func (s *Stream) raw(b *bytes.Buffer, content []byte) {
 
 // streamEvent is the JSON of one data line and its fields by stream position.
 type streamEvent struct {
-	doc   *jsontree.Doc
-	set   *fields.Set
-	typ   string
-	byCtx map[string]*fields.Field
+	doc       *jsontree.Doc
+	set       *fields.Set
+	typ       string
+	byCtx     map[string]*fields.Field
+	ctxOf     map[*fields.Field]string
+	prepended map[*fields.Field]string
 }
 
 func (s *Stream) parse(payload []byte, name string) streamEvent {
@@ -283,8 +292,14 @@ func (s *Stream) parse(payload []byte, name string) streamEvent {
 	if err != nil || doc.Root.Kind != jsontree.Object {
 		return streamEvent{}
 	}
-	ev := streamEvent{doc: doc, set: fields.Walk(doc), byCtx: map[string]*fields.Field{}}
+	ev := streamEvent{doc: doc}
 	ev.typ, _ = doc.Text(doc.Root.Get("type"))
+	if !s.hold {
+		ev.set = fields.Walk(doc)
+		return ev
+	}
+	ev.set = fields.WalkStream(doc)
+	ev.byCtx = make(map[string]*fields.Field, len(ev.set.Fields))
 	root := name + "|" + ev.typ
 	for _, key := range []string{"index", "output_index", "content_index", "item_id"} {
 		if v := doc.Root.Get(key); v != nil {
@@ -308,7 +323,7 @@ func (s *Stream) restoreData(payload []byte, name string, hold bool) (r restored
 		s.raw(&b, payload)
 		return restored{out: b.Bytes()}
 	}
-	r = s.restore(ev, hold)
+	r = s.restore(&ev, hold)
 	s.tally.Add(r.fullTally)
 	if r.full == nil {
 		r.out = payload
@@ -330,21 +345,18 @@ type restored struct {
 // restore restores the fields of one event. With hold, a top-level field that
 // ends in what may start a Placeholder yields a tail: full keeps the tail as
 // it came and cut leaves it out.
-func (s *Stream) restore(ev streamEvent, hold bool) restored {
+func (s *Stream) restore(ev *streamEvent, hold bool) restored {
 	type top struct {
-		f          *fields.Field
-		original   string
-		full, cut  string
-		tail, hits bool
+		f         *fields.Field
+		original  string
+		full, cut string
+		tail      bool
 	}
 	var tops []top
 	r := restored{fullTally: &Tally{}, cutTally: &Tally{}}
 	// strings inside a complete JSON argument go out in full and cut alike
 	var nested Tally
-	ctxOf := map[*fields.Field]string{}
-	for ctx, f := range ev.byCtx {
-		ctxOf[f] = ctx
-	}
+	hasStandIns := hold && s.r.vault.HasStandIns(s.scope)
 	for _, f := range ev.set.Fields {
 		if f.Doc != ev.doc {
 			// A string inside a complete JSON argument.
@@ -354,25 +366,40 @@ func (s *Stream) restore(ev streamEvent, hold bool) restored {
 			continue
 		}
 		escape := isJSONFragment(f.Path, ev.typ)
-		t := top{f: f, full: f.Text}
-		t.original, _ = ev.doc.Text(f.Value)
+		orig := f.Text
+		if ev.prepended != nil {
+			if p, ok := ev.prepended[f]; ok {
+				orig = p
+			}
+		}
+		t := top{f: f, original: orig, full: f.Text}
 		var full Tally
 		if out, ok := s.r.replace(s.scope, f.Text, escape, &full); ok {
 			t.full = out
 		}
 		r.fullTally.Add(&full)
-		if at := s.partialTail(f.Text); hold && at >= 0 {
-			t.tail = true
-			t.cut = f.Text[:at]
-			var cut Tally
-			if out, ok := s.r.replace(s.scope, t.cut, escape, &cut); ok {
-				t.cut = out
+		if hold {
+			if at := s.partialTail(f.Text, hasStandIns); at >= 0 {
+				t.tail = true
+				t.cut = f.Text[:at]
+				var cut Tally
+				if out, ok := s.r.replace(s.scope, t.cut, escape, &cut); ok {
+					t.cut = out
+				}
+				r.cutTally.Add(&cut)
+				if r.tails == nil {
+					r.tails = map[string]string{}
+				}
+				if ev.ctxOf == nil {
+					ev.ctxOf = make(map[*fields.Field]string, len(ev.byCtx))
+					for ctx, field := range ev.byCtx {
+						ev.ctxOf[field] = ctx
+					}
+				}
+				r.tails[ev.ctxOf[f]] = f.Text[at:]
+			} else {
+				r.cutTally.Add(&full)
 			}
-			r.cutTally.Add(&cut)
-			if r.tails == nil {
-				r.tails = map[string]string{}
-			}
-			r.tails[ctxOf[f]] = f.Text[at:]
 		} else {
 			r.cutTally.Add(&full)
 		}
@@ -456,8 +483,8 @@ var openTail = regexp.MustCompile(`^\{\{?[ \t]*(?:[A-Za-z][A-Za-z0-9_]*)?[ \t]*\
 
 // partialTail returns where text ends in what may be the start of a
 // Placeholder, or -1.
-func (s *Stream) partialTail(text string) int {
-	if s.r.vault.HasStandIns(s.scope) {
+func (s *Stream) partialTail(text string, hasStandIns bool) int {
+	if hasStandIns {
 		if k := s.standInTail(text); k >= 0 {
 			return k
 		}
@@ -482,7 +509,8 @@ func (s *Stream) partialTail(text string) int {
 	if j == len(text) || (j > 0 && isWord(text[j-1])) {
 		return -1
 	}
-	if s.mayStartToken(text[j:]) || s.r.vault.StandInPrefix(s.scope, text[j:]) {
+	tail := text[j:]
+	if s.mayStartToken(tail) || (hasStandIns && s.r.vault.StandInPrefix(s.scope, tail)) {
 		return j
 	}
 	return -1
@@ -509,14 +537,26 @@ func (s *Stream) standInTail(text string) int {
 // mayStartToken reports whether word may grow into a bare Placeholder token:
 // an upper-case prefix of a Kind, or a Kind followed by part of a hash.
 func (s *Stream) mayStartToken(word string) bool {
-	upper := strings.ToUpper(word)
-	for _, kind := range s.r.vault.Kinds() {
+	if word == "" {
+		return false
+	}
+	hasUnderscore := strings.IndexByte(word, '_') >= 0
+	if !hasUnderscore && (word[0] < 'A' || word[0] > 'Z') {
+		return false
+	}
+	var upper string
+	if hasUnderscore {
+		upper = strings.ToUpper(word)
+	}
+	for _, kind := range s.r.vault.KindsReadOnly() {
 		if strings.HasPrefix(kind, word) {
 			return true
 		}
-		if rest, ok := strings.CutPrefix(upper, kind+"_"); ok && len(rest) < 8 &&
-			strings.Trim(strings.ToLower(rest), "abcdefghijklmnopqrstuvwxyz234567") == "" {
-			return true
+		if hasUnderscore {
+			if rest, ok := strings.CutPrefix(upper, kind+"_"); ok && len(rest) < 8 &&
+				strings.Trim(strings.ToLower(rest), "abcdefghijklmnopqrstuvwxyz234567") == "" {
+				return true
+			}
 		}
 	}
 	return false
