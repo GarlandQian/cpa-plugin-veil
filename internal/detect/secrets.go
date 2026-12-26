@@ -138,6 +138,7 @@ type secretDetector struct {
 	skipped  int // 因正则语法不兼容被跳过的规则数（Go RE2 下通常为 0）
 	keywords *keywordIndex
 	all      []string        // every rule ID loaded, disabled ones too
+	gitleaks map[string]bool // built-in gitleaks rule IDs (excluded from wildcard allow)
 	user     map[string]bool // the IDs of the rules the user added
 	// allow are the gitleaks files' own allowlists, for all their rules.
 	allow []allowlist
@@ -170,7 +171,7 @@ var fixedRules = []string{"context-secret", "high-entropy"}
 // small set when they are empty or none compiles, then the user's extra
 // rules, leaving out the disabled ones.
 func newSecretDetector(rules, extra []byte, disabled map[string]bool) (*secretDetector, error) {
-	sd := &secretDetector{user: map[string]bool{}, all: append([]string(nil), fixedRules...)}
+	sd := &secretDetector{user: map[string]bool{}, gitleaks: map[string]bool{}, all: append([]string(nil), fixedRules...)}
 	sd.noContext, sd.noEntropy = disabled["context-secret"], disabled["high-entropy"]
 	if len(rules) > 0 {
 		if err := sd.load(rules, disabled, false); err != nil {
@@ -227,6 +228,8 @@ func (sd *secretDetector) load(raw []byte, disabled map[string]bool, user bool) 
 		}
 		if user {
 			sd.user[r.ID] = true
+		} else {
+			sd.gitleaks[r.ID] = true
 		}
 		sd.rules = append(sd.rules, secretRule{r.ID, re, kws, r.Entropy, r.SecretGroup, kind, allowlists(r.Allowlist, r.Allowlists)})
 	}

@@ -16,6 +16,10 @@ type Filter struct {
 	Action string // a record with a value under this Action
 	// Stopped picks only the requests that did not reach the upstream.
 	Stopped bool
+	// OnlyNew picks records containing at least one value seen for the first time.
+	OnlyNew bool
+	// Unrestored picks records whose response had placeholders that could not be restored.
+	Unrestored bool
 }
 
 func (f Filter) match(r Record) bool {
@@ -27,6 +31,24 @@ func (f Filter) match(r Record) bool {
 	}
 	if f.Stopped && r.Stopped == "" {
 		return false
+	}
+	if f.Unrestored && (r.Restored == nil || len(r.Restored.Unrestored) == 0) {
+		return false
+	}
+	if len(f.Kinds) == 0 && f.Action == "" && !f.OnlyNew {
+		return true
+	}
+	if f.OnlyNew {
+		hasNew := false
+		for _, v := range r.Values {
+			if v.New {
+				hasNew = true
+				break
+			}
+		}
+		if !hasNew {
+			return false
+		}
 	}
 	if len(f.Kinds) == 0 && f.Action == "" {
 		return true
@@ -136,8 +158,10 @@ type Day struct {
 	Stopped  int    `json:"stopped"`  // requests that did not reach the upstream
 	// Restored is the places responses had restored, and Unrestored the
 	// Placeholders they held that could not be.
-	Restored   int `json:"restored"`
-	Unrestored int `json:"unrestored"`
+	Restored           int `json:"restored"`
+	Unrestored         int `json:"unrestored"`
+	NewRequests        int `json:"new_requests,omitempty"`
+	UnrestoredRequests int `json:"unrestored_requests,omitempty"`
 }
 
 // Count is one Kind's, caller's, model's or rule's share.
@@ -168,9 +192,11 @@ type Summary struct {
 	Distinct   int     `json:"distinct"`
 	Warned     int     `json:"warned"`
 	Stopped    int     `json:"stopped"`
-	Restored   int     `json:"restored"`
-	Unrestored int     `json:"unrestored"`
-	Kinds      []Count `json:"kinds"`
+	Restored           int     `json:"restored"`
+	Unrestored         int     `json:"unrestored"`
+	NewRequests        int     `json:"new_requests,omitempty"`
+	UnrestoredRequests int     `json:"unrestored_requests,omitempty"`
+	Kinds              []Count `json:"kinds"`
 	Callers    []Count `json:"callers"`
 	Models     []Count `json:"models"`
 	Rules      []Count `json:"rules"`
@@ -222,10 +248,17 @@ func (a *agg) add(r Record) {
 		for _, n := range r.Restored.Unrestored {
 			a.day.Unrestored += n
 		}
+		if len(r.Restored.Unrestored) > 0 {
+			a.day.UnrestoredRequests++
+		}
 	}
+	hasNew := false
 	seenKinds, seenRules := map[string]bool{}, map[string]bool{}
 	for _, v := range r.Values {
 		a.day.N += v.N
+		if v.New {
+			hasNew = true
+		}
 		if v.Action == "warn" {
 			a.day.Warned += v.N
 		}
@@ -260,6 +293,9 @@ func (a *agg) add(r Record) {
 			sh.distinct[v.Placeholder] = true
 		}
 	}
+	if hasNew {
+		a.day.NewRequests++
+	}
 	a.day.Distinct = len(a.distinct)
 }
 
@@ -284,6 +320,8 @@ func (a *agg) merge(b *agg) {
 	a.day.Stopped += b.day.Stopped
 	a.day.Restored += b.day.Restored
 	a.day.Unrestored += b.day.Unrestored
+	a.day.NewRequests += b.day.NewRequests
+	a.day.UnrestoredRequests += b.day.UnrestoredRequests
 	for p := range b.distinct {
 		a.distinct[p] = true
 	}
@@ -342,6 +380,7 @@ func (s *Store) Summary(days int) Summary {
 	out.Requests, out.N, out.Distinct = total.day.Requests, total.day.N, total.day.Distinct
 	out.Warned, out.Stopped = total.day.Warned, total.day.Stopped
 	out.Restored, out.Unrestored = total.day.Restored, total.day.Unrestored
+	out.NewRequests, out.UnrestoredRequests = total.day.NewRequests, total.day.UnrestoredRequests
 	out.Kinds = counts(total.kinds)
 	out.Callers = counts(total.callers)
 	out.Models = counts(total.models)

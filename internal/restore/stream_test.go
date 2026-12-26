@@ -497,3 +497,47 @@ func TestStreamBareGeminiChunks(t *testing.T) {
 		t.Fatalf("text = %q\n%s", text.String(), out)
 	}
 }
+
+func TestStreamSingleLineSSEChunksWithoutBlankLine(t *testing.T) {
+	r, v := newRestorer(t)
+	p := v.Placeholder("", "EMAIL", "a@b.com")
+	var chunks []string
+	for _, piece := range split("contact "+p+" ok", 5) {
+		b, _ := json.Marshal(map[string]any{"id": "c", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": piece}}}})
+		chunks = append(chunks, "data: "+string(b))
+	}
+	chunks = append(chunks, `data: {"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, "data: [DONE]")
+	// Mirror CPA's line-per-chunk SSE writer: each returned chunk is written as a line.
+	s := r.NewStream("", true)
+	var out strings.Builder
+	for _, c := range chunks {
+		got, _ := s.Chunk([]byte(c))
+		if len(got) > 0 {
+			out.Write(got)
+			if got[len(got)-1] != '\n' {
+				out.WriteByte('\n')
+			}
+		}
+	}
+	var text strings.Builder
+	for _, line := range strings.Split(out.String(), "\n") {
+		payload, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue
+		}
+		payload = strings.TrimSpace(payload)
+		if payload == "[DONE]" {
+			continue
+		}
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			t.Fatalf("invalid SSE JSON %q in %q: %v", payload, out.String(), err)
+		}
+		if s, ok := dig(ev, "choices", 0, "delta", "content").(string); ok {
+			text.WriteString(s)
+		}
+	}
+	if text.String() != "contact a@b.com ok" {
+		t.Fatalf("text = %q\nout = %q", text.String(), out.String())
+	}
+}

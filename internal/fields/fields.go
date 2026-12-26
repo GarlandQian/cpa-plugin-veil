@@ -35,6 +35,8 @@ var keptKeys = map[string]bool{
 	"model": true, "type": true, "role": true, "object": true, "event": true, "status": true,
 	"stop_reason": true, "finish_reason": true, "cache_control": true, "service_tier": true,
 	"media_type": true, "mime_type": true, "mimeType": true, "url": true, "image_url": true,
+	"file_uri": true, "fileUri": true, "audio_url": true, "video_url": true, "b64_json": true,
+	"ciphertext": true, "encrypted_summary": true, "agent": true, "voice": true,
 	"reasoning_effort": true, "effort": true,
 }
 
@@ -46,7 +48,7 @@ var definitionKeys = map[string]bool{
 	"reasoning": true, "thinking": true, "include": true, "output_format": true, "output_config": true,
 	"generationConfig": true, "generation_config": true, "safetySettings": true, "safety_settings": true,
 	"stream_options": true, "client_metadata": true, "additional_tools": true, "tool_search_output": true,
-	"mcp_servers": true,
+	"mcp_servers": true, "modalities": true, "audio": true,
 }
 
 // toolUseTypes are the Claude content blocks whose input is a tool's
@@ -234,7 +236,7 @@ func (w *walker) object(doc *jsontree.Doc, o *jsontree.Value, key string, m mode
 			w.value(doc, v, k, k, tool)
 		default:
 			switch {
-			case isRoot && definitionKeys[k] && (k != "text" || v.Kind == jsontree.Object):
+			case isRoot && definitionKeys[k] && (k != "text" && k != "audio" || v.Kind == jsontree.Object):
 				w.value(doc, v, k, k, definition)
 			case isRoot && k == "request" && v.Kind == jsontree.Object:
 				// Gemini CLI wraps a Gemini request in a top-level request.

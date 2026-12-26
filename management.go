@@ -6,10 +6,15 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"github.com/GarlandQian/cpa-plugin-veil/internal/detect"
+	"github.com/GarlandQian/cpa-plugin-veil/internal/mask"
 	"github.com/GarlandQian/cpa-plugin-veil/internal/records"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/GarlandQian/cpa-plugin-veil/internal/vault"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // recordsPage is the Masking records page. CPA serves plugin resources to
@@ -64,6 +69,8 @@ func managementRoutes(resourceBase string) abiManagementRegistration {
 			{Method: http.MethodGet, Path: base + "/record-values"},
 			{Method: http.MethodPost, Path: base + "/clear"},
 			{Method: http.MethodPost, Path: base + "/preview"},
+			{Method: http.MethodGet, Path: base + "/status"},
+			{Method: http.MethodGet, Path: base + "/metrics"},
 		},
 		Resources: []abiManagementRoute{{
 			Path:        "/index.html",
@@ -97,19 +104,33 @@ func (p *veilPlugin) handleManagement(req pluginapi.ManagementRequest) pluginapi
 	name := path[strings.LastIndexByte(path, '/')+1:]
 	switch req.Method + " " + name {
 	case "GET summary":
-		return p.summary(req)
+		return p.withRawHeader(p.summary(req))
 	case "GET records":
-		return p.list(req)
+		return p.withRawHeader(p.list(req))
 	case "GET record":
-		return p.recordDetail(req)
+		return p.withRawHeader(p.recordDetail(req))
 	case "GET record-values":
-		return p.recordValues(req)
+		return p.withRawHeader(p.recordValues(req))
 	case "POST clear":
-		return p.clearRecords()
+		return p.withRawHeader(p.clearRecords())
 	case "POST preview":
-		return p.preview(req)
+		return p.withRawHeader(p.preview(req))
+	case "GET status":
+		return p.withRawHeader(p.statusHandler())
+	case "GET metrics":
+		return p.metricsHandler()
 	}
-	return jsonResponse(http.StatusNotFound, map[string]string{"error": "not found"})
+	return p.withRawHeader(jsonResponse(http.StatusNotFound, map[string]string{"error": "not found"}))
+}
+
+func (p *veilPlugin) withRawHeader(resp pluginapi.ManagementResponse) pluginapi.ManagementResponse {
+	if p != nil && p.schemaVersion >= pluginabi.SchemaVersionRawManagementResponse {
+		if resp.Headers == nil {
+			resp.Headers = http.Header{}
+		}
+		resp.Headers.Set("X-Veil-Raw-JSON", "1")
+	}
+	return resp
 }
 
 func (p *veilPlugin) summary(req pluginapi.ManagementRequest) pluginapi.ManagementResponse {
@@ -151,7 +172,13 @@ func (p *veilPlugin) list(req pluginapi.ManagementRequest) pluginapi.ManagementR
 		}
 		limit = n
 	}
-	f := records.Filter{Model: q.Get("model"), Action: q.Get("action"), Stopped: q.Get("stopped") == "1"}
+	f := records.Filter{
+		Model:      q.Get("model"),
+		Action:     q.Get("action"),
+		Stopped:    q.Get("stopped") == "1",
+		OnlyNew:    q.Get("new") == "1",
+		Unrestored: q.Get("unrestored") == "1",
+	}
 	for _, kind := range strings.Split(q.Get("kind"), ",") {
 		if kind = strings.TrimSpace(kind); kind != "" {
 			f.Kinds = append(f.Kinds, kind)
@@ -244,21 +271,33 @@ func (p *veilPlugin) clearRecords() pluginapi.ManagementResponse {
 
 // previewHit is one value a preview found, told as a record tells it.
 type previewHit struct {
-	Placeholder string `json:"p"`
-	Kind        string `json:"kind"`
-	Rule        string `json:"rule,omitempty"`
-	Head        string `json:"head,omitempty"`
-	Len         int    `json:"len"`
-	N           int    `json:"n"`
-	Action      string `json:"action"`
+	Placeholder string   `json:"p"`
+	Kind        string   `json:"kind"`
+	Rule        string   `json:"rule,omitempty"`
+	Head        string   `json:"head,omitempty"`
+	Len         int      `json:"len"`
+	N           int      `json:"n"`
+	Action      string   `json:"action"`
+	Paths       []string `json:"paths,omitempty"`
 }
 
 func (p *veilPlugin) preview(req pluginapi.ManagementRequest) pluginapi.ManagementResponse {
 	var in struct {
-		Text string `json:"text"`
+		Text     string           `json:"text"`
+		Mode     string           `json:"mode,omitempty"`
+		Model    string           `json:"model,omitempty"`
+		Format   string           `json:"format,omitempty"`
+		Override *previewOverride `json:"override,omitempty"`
 	}
 	if err := json.Unmarshal(req.Body, &in); err != nil {
 		return badRequest("the body must be {\"text\": \"...\"}")
+	}
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	if mode == "" {
+		mode = "text"
+	}
+	if mode != "text" && mode != "json" {
+		return badRequest("mode must be text or json")
 	}
 	truncated := false
 	if len(in.Text) > previewMax {
@@ -268,12 +307,192 @@ func (p *veilPlugin) preview(req pluginapi.ManagementRequest) pluginapi.Manageme
 		}
 		in.Text, truncated = in.Text[:cut], true
 	}
-	text, values := p.masker.Preview(in.Text)
+	masker := p.masker
+	var matchedPolicies []string
+	if p.policies != nil {
+		var err error
+		masker, matchedPolicies, err = p.policies.resolveOverlay(strings.TrimSpace(in.Model), "", strings.TrimSpace(in.Format), in.Override)
+		if err != nil {
+			return badRequest("invalid override: " + err.Error())
+		}
+	}
+	start := time.Now()
+	var (
+		text    string
+		values  []mask.Value
+		blocked bool
+	)
+	if mode == "json" {
+		var err error
+		text, values, blocked, err = masker.PreviewJSON([]byte(in.Text))
+		if err != nil {
+			return badRequest("text must be a valid JSON object when mode is json")
+		}
+	} else {
+		text, values = masker.Preview(in.Text)
+		for _, v := range values {
+			if v.Action == mask.Block {
+				blocked = true
+				break
+			}
+		}
+	}
 	hits := make([]previewHit, 0, len(values))
 	for _, v := range values {
-		hits = append(hits, previewHit{v.Placeholder, v.Kind, v.Rule, v.Head, v.Len, v.N, string(v.Action)})
+		hits = append(hits, previewHit{
+			Placeholder: v.Placeholder,
+			Kind:        v.Kind,
+			Rule:        v.Rule,
+			Head:        v.Head,
+			Len:         v.Len,
+			N:           v.N,
+			Action:      string(v.Action),
+			Paths:       v.Paths,
+		})
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"text": text, "hits": hits, "truncated": truncated})
+	return jsonResponse(http.StatusOK, map[string]any{
+		"mode":        mode,
+		"text":        text,
+		"hits":        hits,
+		"blocked":     blocked,
+		"truncated":   truncated,
+		"duration_ms": roundMS(float64(time.Since(start).Microseconds()) / 1000.0),
+		"policy":      matchedPolicies,
+	})
+}
+
+func (p *veilPlugin) metricsHandler() pluginapi.ManagementResponse {
+	return pluginapi.ManagementResponse{
+		StatusCode: http.StatusOK,
+		Headers: http.Header{
+			"Content-Type":  {"text/plain; version=0.0.4; charset=utf-8"},
+			"Cache-Control": {"no-store"},
+		},
+		Body: []byte(p.renderPrometheusMetrics()),
+	}
+}
+
+func (p *veilPlugin) statusHandler() pluginapi.ManagementResponse {
+	cats := make(map[string]bool, len(detect.Categories))
+	for _, c := range detect.Categories {
+		cats[c.ID] = c.On
+	}
+	for k, v := range p.cfg.Categories {
+		cats[k] = v
+	}
+	actions, _ := p.cfg.actions()
+	actionNames := make(map[string]string, len(actions))
+	for k, v := range actions {
+		actionNames[k] = string(v)
+	}
+	type policyInfo struct {
+		Name        string            `json:"name"`
+		Models      []string          `json:"models,omitempty"`
+		SkipModels  []string          `json:"skip_models,omitempty"`
+		Formats     []string          `json:"formats,omitempty"`
+		SkipFormats []string          `json:"skip_formats,omitempty"`
+		Categories  map[string]bool   `json:"categories,omitempty"`
+		Actions     map[string]string `json:"actions,omitempty"`
+		TermsCount  int               `json:"terms_count,omitempty"`
+		AllowCount  int               `json:"allow_count,omitempty"`
+		Disabled    int               `json:"disabled_rules_count,omitempty"`
+	}
+	pols := make([]policyInfo, 0, len(p.cfg.Policies))
+	for i, pol := range p.cfg.Policies {
+		name := pol.Name
+		if name == "" {
+			name = "policy-" + strconv.Itoa(i+1)
+		}
+		pols = append(pols, policyInfo{
+			Name:        name,
+			Models:      pol.Models,
+			SkipModels:  pol.SkipModels,
+			Formats:     pol.Formats,
+			SkipFormats: pol.SkipFormats,
+			Categories:  pol.Categories,
+			Actions:     pol.Actions,
+			TermsCount:  len(pol.Terms),
+			AllowCount:  len(pol.Allow),
+			Disabled:    len(pol.DisabledRules),
+		})
+	}
+	keySource := "ephemeral"
+	if p.cfg.Key != "" {
+		keySource = "config"
+	} else if p.pluginDir != "" {
+		keySource = "file"
+	}
+	var startedAt, lastReconf, lastActivity string
+	var uptime int64
+	if p.telemetry != nil {
+		startedAt = p.telemetry.startedAt.Format(time.RFC3339)
+		uptime = max(0, int64(time.Since(p.telemetry.startedAt).Seconds()))
+		if ns := p.telemetry.lastReconfiguredAt.Load(); ns > 0 {
+			lastReconf = time.Unix(0, ns).UTC().Format(time.RFC3339)
+		}
+		if ns := p.telemetry.lastActivityAt.Load(); ns > 0 {
+			lastActivity = time.Unix(0, ns).UTC().Format(time.RFC3339)
+		}
+	}
+	var vaultLen, sentLen int
+	var sentPersisted bool
+	if p.vault != nil {
+		vaultLen = p.vault.Len()
+	}
+	if p.masker != nil {
+		sentLen = p.masker.SentCount()
+		sentPersisted = p.masker.SentPersisted()
+	}
+	var recPersisted bool
+	var recDropped int64
+	if p.records != nil {
+		recPersisted = p.records.Persisted()
+		recDropped = p.records.Dropped()
+	}
+	abiVer := p.abiVersion
+	if abiVer == 0 {
+		abiVer = 1
+	}
+	var alerts alertStatus
+	if p.alerts != nil {
+		alerts = p.alerts.status()
+	}
+	return jsonResponse(http.StatusOK, map[string]any{
+		"version":              pluginVersion,
+		"abi_version":          abiVer,
+		"schema_version":       p.schemaVersion,
+		"started_at":           startedAt,
+		"uptime_seconds":       uptime,
+		"last_reconfigured_at": lastReconf,
+		"last_activity_at":     lastActivity,
+		"persistence": map[string]any{
+			"has_dir":           p.pluginDir != "",
+			"key_source":        keySource,
+			"sent_persisted":    sentPersisted,
+			"sent_entries":      sentLen,
+			"vault_entries":     vaultLen,
+			"vault_limit":       vault.DefaultLimit,
+			"records_enabled":   p.records != nil,
+			"records_persisted": recPersisted,
+			"records_dropped":   recDropped,
+		},
+		"policy": map[string]any{
+			"models":               p.cfg.Models,
+			"skip_models":          p.cfg.SkipModels,
+			"formats":              p.cfg.Formats,
+			"skip_formats":         p.cfg.SkipFormats,
+			"categories":           cats,
+			"actions":              actionNames,
+			"terms_count":          len(p.cfg.Terms),
+			"allow_count":          len(p.cfg.Allow),
+			"disabled_rules_count": len(p.cfg.DisabledRules),
+			"rules_loaded":         p.rulesLoaded,
+			"rules_skipped":        p.rulesSkipped,
+			"policies":             pols,
+		},
+		"telemetry": p.telemetry.snapshot(),
+		"alerts":    alerts,
+	})
 }
 
 func badRequest(message string) pluginapi.ManagementResponse {

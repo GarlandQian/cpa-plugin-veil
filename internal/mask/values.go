@@ -1,10 +1,15 @@
 package mask
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/GarlandQian/cpa-plugin-veil/internal/detect"
+	"github.com/GarlandQian/cpa-plugin-veil/internal/fields"
+	"github.com/GarlandQian/cpa-plugin-veil/internal/jsontree"
 	"github.com/GarlandQian/cpa-plugin-veil/internal/vault"
 )
 
@@ -191,4 +196,65 @@ func (m *Masker) Preview(text string) (string, []Value) {
 	values := newValueSet()
 	values.addField(text, "", hits, reps, m.action, nil, false, "", nil)
 	return b.String(), values.list
+}
+
+// PreviewJSON dry-runs masking across a JSON object using the exact same field
+// traversal and DetectField logic as live requests, without mutating the Vault,
+// Known values, Sent forms, or Masking records.
+func (m *Masker) PreviewJSON(body []byte) (string, []Value, bool, error) {
+	doc, err := jsontree.Parse(body)
+	if err != nil {
+		return "", nil, false, ErrMalformed
+	}
+	if doc.Root.Kind != jsontree.Object {
+		return "", nil, false, errors.New("JSON preview expects a JSON object")
+	}
+	w := fields.Walk(doc)
+	values := newValueSet()
+	blocked := false
+	for _, f := range w.Fields {
+		if len(f.Text) < minFieldLen {
+			continue
+		}
+		rawHits := m.detector.DetectField(f.Key, f.Text)
+		if len(rawHits) == 0 {
+			continue
+		}
+		hits := make([]span, len(rawHits))
+		for j, h := range rawHits {
+			hits[j] = span{h.Start, h.End, string(h.Kind), h.Rule}
+		}
+		hits = outsidePlaceholders(f.Text, hits)
+		if len(hits) == 0 {
+			continue
+		}
+		reps := make([]string, len(hits))
+		var b strings.Builder
+		prev := 0
+		for i, s := range hits {
+			reps[i] = m.vault.Peek(vault.DefaultScope, s.kind, f.Text[s.start:s.end])
+			act := m.action(s.kind)
+			if act == Block {
+				blocked = true
+			}
+			if act == Warn {
+				continue
+			}
+			b.WriteString(f.Text[prev:s.start])
+			b.WriteString(reps[i])
+			prev = s.end
+		}
+		if prev > 0 {
+			b.WriteString(f.Text[prev:])
+			f.Doc.SetString(f.Value, b.String())
+		}
+		values.addField(f.Text, f.Path, hits, reps, m.action, nil, false, "", nil)
+	}
+	w.Commit()
+	out := doc.Bytes()
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, out, "", "  "); err == nil {
+		return indented.String(), values.list, blocked, nil
+	}
+	return string(out), values.list, blocked, nil
 }

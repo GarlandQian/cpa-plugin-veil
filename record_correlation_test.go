@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"github.com/GarlandQian/cpa-plugin-veil/internal/records"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const correlationTerm = "veil-record-correlation"
@@ -70,7 +70,7 @@ func maskRecordRuntime(t *testing.T, r *pluginRuntime, id, caller string) ([]byt
 
 func restoreRecordRuntime(t *testing.T, r *pluginRuntime, id, caller string, masked []byte, placeholder string, count int, stream bool) {
 	t.Helper()
-	h := &fakeHost{t: t, profile: hostV8, runtime: r, schema: veilSchemaVersion}
+	h := &fakeHost{t: t, profile: hostV8, runtime: r, schema: schemaFor(hostV8.schema)}
 	req := &fakeRequest{id: id, headers: bearer(caller), original: masked, upstream: masked}
 	text := strings.Repeat(placeholder+" ", count)
 	var restored string

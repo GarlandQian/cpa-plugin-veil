@@ -53,6 +53,26 @@ func decodeResponseCall(src []byte) (abiResponseInterceptRequest, error) {
 			}
 			out.scope = scope
 			out.hasScope = true
+		case strings.EqualFold(key, "ResponseHeaders"):
+			ct, err := d.readResponseContentType()
+			if err != nil {
+				return err
+			}
+			if ct != "" {
+				out.ResponseContentType = ct
+			}
+		case strings.EqualFold(key, "CallerScope"):
+			if v, ok, err := d.readOptionalString(); err != nil {
+				return err
+			} else if ok {
+				out.CallerScope = v
+			}
+		case strings.EqualFold(key, "Metadata"):
+			if cs, err := d.readMetadataCallerScope(); err != nil {
+				return err
+			} else if cs != "" && out.CallerScope == "" {
+				out.CallerScope = cs
+			}
 		case strings.EqualFold(key, "Body"):
 			b, _, err := d.readBytes("Body")
 			if err != nil {
@@ -100,6 +120,26 @@ func decodeStreamChunkCall(src []byte) (abiStreamChunkInterceptRequest, error) {
 			}
 			out.scope = scope
 			out.hasScope = true
+		case strings.EqualFold(key, "ResponseHeaders"):
+			ct, err := d.readResponseContentType()
+			if err != nil {
+				return err
+			}
+			if ct != "" {
+				out.ResponseContentType = ct
+			}
+		case strings.EqualFold(key, "CallerScope"):
+			if v, ok, err := d.readOptionalString(); err != nil {
+				return err
+			} else if ok {
+				out.CallerScope = v
+			}
+		case strings.EqualFold(key, "Metadata"):
+			if cs, err := d.readMetadataCallerScope(); err != nil {
+				return err
+			} else if cs != "" && out.CallerScope == "" {
+				out.CallerScope = cs
+			}
 		case strings.EqualFold(key, "Body"):
 			b, _, err := d.readBytes("Body")
 			if err != nil {
@@ -900,6 +940,18 @@ func decodeRequestCall(src []byte) (abiRequestInterceptRequest, bool, error) {
 				return err
 			}
 			out.Headers = h
+		case strings.EqualFold(key, "CallerScope"):
+			if v, ok, err := d.readOptionalString(); err != nil {
+				return err
+			} else if ok {
+				out.CallerScope = v
+			}
+		case strings.EqualFold(key, "Metadata"):
+			if cs, err := d.readMetadataCallerScope(); err != nil {
+				return err
+			} else if cs != "" && out.CallerScope == "" {
+				out.CallerScope = cs
+			}
 		case strings.EqualFold(key, "Body"):
 			hasBody = true
 			b, _, err := d.readBytes("Body")
@@ -923,4 +975,166 @@ func decodeRequestCall(src []byte) (abiRequestInterceptRequest, bool, error) {
 		return abiRequestInterceptRequest{}, false, err
 	}
 	return out, hasBody, nil
+}
+
+// readOptionalString reads a JSON string if present, or silently skips any
+// other JSON value type so unexpected changes in optional fields never fail
+// a hook call (ADR-0002).
+func (d *abiJSONDecoder) readOptionalString() (string, bool, error) {
+	if d.pos >= len(d.src) {
+		return "", false, d.syntaxError("unexpected end")
+	}
+	if d.src[d.pos] == '"' {
+		s, err := d.readStringLiteral()
+		return s, true, err
+	}
+	return "", false, d.skipValue(0)
+}
+
+// readMetadataCallerScope tolerantly reads Metadata.caller_scope when Metadata
+// is an object; any unexpected shape is skipped without error.
+func (d *abiJSONDecoder) readMetadataCallerScope() (string, error) {
+	if d.pos >= len(d.src) {
+		return "", d.syntaxError("unexpected end")
+	}
+	if d.src[d.pos] != '{' {
+		return "", d.skipValue(0)
+	}
+	d.pos++
+	d.space()
+	if d.pos < len(d.src) && d.src[d.pos] == '}' {
+		d.pos++
+		return "", nil
+	}
+	var cs string
+	for {
+		d.space()
+		if d.pos >= len(d.src) || d.src[d.pos] != '"' {
+			return "", d.syntaxError("expected key")
+		}
+		k, err := d.readStringLiteral()
+		if err != nil {
+			return "", err
+		}
+		d.space()
+		if d.pos >= len(d.src) || d.src[d.pos] != ':' {
+			return "", d.syntaxError("expected :")
+		}
+		d.pos++
+		d.space()
+		if k == "caller_scope" {
+			v, ok, err := d.readOptionalString()
+			if err != nil {
+				return "", err
+			}
+			if ok {
+				cs = v
+			}
+		} else if err := d.skipValue(0); err != nil {
+			return "", err
+		}
+		d.space()
+		if d.pos >= len(d.src) {
+			return "", d.syntaxError("unterminated object")
+		}
+		switch d.src[d.pos] {
+		case ',':
+			d.pos++
+		case '}':
+			d.pos++
+			return cs, nil
+		default:
+			return "", d.syntaxError("expected , or }")
+		}
+	}
+}
+
+// readResponseContentType tolerantly extracts the first Content-Type header
+// value from ResponseHeaders without allocating an http.Header map.
+func (d *abiJSONDecoder) readResponseContentType() (string, error) {
+	if d.pos >= len(d.src) {
+		return "", d.syntaxError("unexpected end")
+	}
+	if d.src[d.pos] != '{' {
+		return "", d.skipValue(0)
+	}
+	d.pos++
+	d.space()
+	if d.pos < len(d.src) && d.src[d.pos] == '}' {
+		d.pos++
+		return "", nil
+	}
+	var ct string
+	for {
+		d.space()
+		if d.pos >= len(d.src) || d.src[d.pos] != '"' {
+			return "", d.syntaxError("expected header key")
+		}
+		k, err := d.readStringLiteral()
+		if err != nil {
+			return "", err
+		}
+		d.space()
+		if d.pos >= len(d.src) || d.src[d.pos] != ':' {
+			return "", d.syntaxError("expected :")
+		}
+		d.pos++
+		d.space()
+		if strings.EqualFold(k, "Content-Type") {
+			if d.pos < len(d.src) && d.src[d.pos] == '[' {
+				d.pos++
+				d.space()
+				if d.pos < len(d.src) && d.src[d.pos] == ']' {
+					d.pos++
+				} else {
+					idx := 0
+					for {
+						d.space()
+						if idx == 0 {
+							v, ok, err := d.readOptionalString()
+							if err != nil {
+								return "", err
+							}
+							if ok {
+								ct = v
+							}
+						} else if err := d.skipValue(0); err != nil {
+							return "", err
+						}
+						idx++
+						d.space()
+						if d.pos >= len(d.src) {
+							return "", d.syntaxError("unterminated array")
+						}
+						if d.src[d.pos] == ',' {
+							d.pos++
+							continue
+						}
+						if d.src[d.pos] == ']' {
+							d.pos++
+							break
+						}
+						return "", d.syntaxError("expected , or ]")
+					}
+				}
+			} else if err := d.skipValue(0); err != nil {
+				return "", err
+			}
+		} else if err := d.skipValue(0); err != nil {
+			return "", err
+		}
+		d.space()
+		if d.pos >= len(d.src) {
+			return "", d.syntaxError("unterminated object")
+		}
+		switch d.src[d.pos] {
+		case ',':
+			d.pos++
+		case '}':
+			d.pos++
+			return ct, nil
+		default:
+			return "", d.syntaxError("expected , or }")
+		}
+	}
 }

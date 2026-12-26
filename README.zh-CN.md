@@ -181,10 +181,14 @@ plugins:
 | `disabled_rules`| array  | `[]` | 要关闭的规则 ID                                                    |
 | `categories`    | object | `{}` | 打开或关闭类别，见[规则](#规则)                                             |
 | `terms`         | array  | `[]` | 始终掩码的用户词，类型为 `TERM`                                          |
-| `allow`         | array  | `[]` | 永不掩码的值，已知值也包括在内                                     |
+| `allow`         | array  | `[]` | 永不掩码的值（精确大小写不敏感；含 `*` 的通配符需至少 4 个非 `*` 字符，仅作用于非密钥/非自定义词检测） |
 | `actions`       | object | `{}` | 按类型（`EMAIL`、`SECRET` 等）指定处理方式：`mask`（默认）、`block` 或 `warn` |
-| `skip_models`   | array  | `[]` | 命中的模型不做掩码                                                 |
-| `skip_formats`  | array  | `[]` | 命中的来源格式不做掩码                                               |
+| `models`        | array  | `[]` | 仅对命中的模型或通配符（`*`、`?`）做掩码（留空匹配全部） |
+| `skip_models`   | array  | `[]` | 命中的模型或通配符（`*`、`?`）不做掩码 |
+| `formats`       | array  | `[]` | 仅对命中的来源格式做掩码（支持常见别名，留空匹配全部） |
+| `skip_formats`  | array  | `[]` | 命中的来源格式不做掩码（支持常见别名） |
+| `policies`      | array  | `[]` | 分级策略叠加（`name`、`models`、`skip_models`、`formats`、`skip_formats`、`categories`、`actions`、`terms`、`allow`、`disabled_rules`） |
+| `alerts`        | object | `{}` | 异步零明文 Webhook 告警（`webhook_url`、`events`: `block`/`warn`/`error`、`timeout_ms`、`headers`） |
 | `records`       | bool   | `true` | 为每个有值被掩码、告警或拦截的请求保留一条脱敏记录，从不包含原值；只在 `base_dir` 下落盘，CPA 直接从插件目录加载库文件时也可落在该目录 |
 
 当 `gitleaks_toml` 为空、且解析出的基准目录下不存在 `rules/gitleaks.toml` 时，插件使用构建时内嵌到二进制中的规则。
@@ -415,11 +419,13 @@ plugins:
 | 接口 | 作用 |
 |---|---|
 | `GET /v0/management/plugins/veil/summary?days=7` | 最近若干天（1 到 30）的汇总 |
-| `GET /v0/management/plugins/veil/records` | 记录列表，每条带一段上下文 `glimpse`，参数 `before`、`limit`、`kind`、`caller`、`model`、`action`、`stopped=1` |
-| `GET /v0/management/plugins/veil/record?key=` | 一条记录，带上下文和还原情况 |
+| `GET /v0/management/plugins/veil/records` | 分页记录列表，支持 `before`、`limit`、`kind`、`caller`、`model`、`action`、`stopped=1`、`new=1`、`unrestored=1` |
+| `GET /v0/management/plugins/veil/record?key=` | 单条记录详情与上下文 |
 | `GET /v0/management/plugins/veil/record-values?key=` | 该记录可用的原值映射；不可用值省略，响应设置 `Cache-Control: no-store` |
 | `POST /v0/management/plugins/veil/clear` | 清空记录 |
-| `POST /v0/management/plugins/veil/preview` | 预览 `{"text": "..."}`，最多 64 KB |
+| `POST /v0/management/plugins/veil/preview` | 预览 `{"text": "...", "mode": "text|json", "model": "...", "format": "...", "override": {...}}`，最多 64 KB |
+| `GET /v0/management/plugins/veil/status` | 运行态、ABI/schema、持久化状态（`key`/`veil.sent`/`vault`）、生效策略、遥测与告警快照 |
+| `GET /v0/management/plugins/veil/metrics` | Prometheus `0.0.4` 指标 |
 
 在 CPA-Manager-Plus 里打开时，页面会读取面板保存的管理密钥（需要勾选“记住密码”），并跟随面板的主题和语言；读不到密钥时会请你输入一次，只保存在当前标签页里。
 
@@ -443,6 +449,7 @@ plugins:
 | `userhost` | `USERNAME`、`HOSTNAME`                  | 关  | 命令提示符和 ssh/scp/rsync 命令里的 `user@host`，以及 `hostname:`、`User:` 行     |
 | `ip`       | `IP`                                   | 关  | 公网 IPv4 和 IPv6；内网、回环、链路本地、CGNAT、文档地址和公共 DNS 永远不掩              |
 | `bucket`   | `BUCKET`                               | 关  | `s3://`、`gs://` 等 URL 和域名里的云存储 bucket                                |
+| `uscc`     | `USCC`                                 | 关  | 中国统一社会信用代码（GB 32100-2015，含 18 位校验位验证）                          |
 
 `home`、`userhost`、`ip`、`bucket` 默认关闭，因为主目录和主机名几乎出现在每个编程请求里，而且模型需要逐字照抄它们。
 
