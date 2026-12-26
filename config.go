@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,8 @@ import (
 
 const pluginName = "veil"
 
+const maxPolicies = 64
+
 type veilConfig struct {
 	Key           string            `yaml:"key"`
 	BaseDir       string            `yaml:"base_dir"`
@@ -25,11 +28,35 @@ type veilConfig struct {
 	Categories    map[string]bool   `yaml:"categories"`
 	Terms         []termConfig      `yaml:"terms"`
 	Allow         []string          `yaml:"allow"`
+	Models        []string          `yaml:"models"`
 	SkipModels    []string          `yaml:"skip_models"`
+	Formats       []string          `yaml:"formats"`
 	SkipFormats   []string          `yaml:"skip_formats"`
 	Actions       map[string]string `yaml:"actions"`
+	Policies      []policyConfig    `yaml:"policies"`
+	Alerts        alertsConfig      `yaml:"alerts"`
 	// Records keeps a Masking record of each request; on unless false.
 	Records *bool `yaml:"records"`
+}
+
+type policyConfig struct {
+	Name          string            `yaml:"name"`
+	Models        []string          `yaml:"models"`
+	SkipModels    []string          `yaml:"skip_models"`
+	Formats       []string          `yaml:"formats"`
+	SkipFormats   []string          `yaml:"skip_formats"`
+	Categories    map[string]bool   `yaml:"categories"`
+	Actions       map[string]string `yaml:"actions"`
+	Terms         []termConfig      `yaml:"terms"`
+	Allow         []string          `yaml:"allow"`
+	DisabledRules []string          `yaml:"disabled_rules"`
+}
+
+type alertsConfig struct {
+	WebhookURL string            `yaml:"webhook_url"`
+	Events     []string          `yaml:"events"`
+	TimeoutMS  int               `yaml:"timeout_ms"`
+	Headers    map[string]string `yaml:"headers"`
 }
 
 // recordsOn says Masking records are kept.
@@ -92,9 +119,62 @@ func parseConfig(raw []byte) (veilConfig, []string, error) {
 			removed = append(removed, key)
 		}
 	}
+	cfg.Models = nonEmptyTrimmed(cfg.Models)
 	cfg.SkipModels = nonEmptyTrimmed(cfg.SkipModels)
+	cfg.Formats = nonEmptyTrimmed(cfg.Formats)
 	cfg.SkipFormats = nonEmptyTrimmed(cfg.SkipFormats)
+	if len(cfg.Policies) > maxPolicies {
+		return cfg, nil, fmt.Errorf("invalid veil config: at most %d policies are allowed", maxPolicies)
+	}
+	for i := range cfg.Policies {
+		p := &cfg.Policies[i]
+		p.Name = strings.TrimSpace(p.Name)
+		p.Models = nonEmptyTrimmed(p.Models)
+		p.SkipModels = nonEmptyTrimmed(p.SkipModels)
+		p.Formats = nonEmptyTrimmed(p.Formats)
+		p.SkipFormats = nonEmptyTrimmed(p.SkipFormats)
+		if _, err := parseActionsMap(p.Actions); err != nil {
+			return cfg, nil, fmt.Errorf("invalid veil config: policies[%d]: %w", i, err)
+		}
+	}
+	if err := cfg.Alerts.normalizeAndValidate(); err != nil {
+		return cfg, nil, fmt.Errorf("invalid veil config: %w", err)
+	}
 	return cfg, removed, nil
+}
+
+func (a *alertsConfig) normalizeAndValidate() error {
+	a.WebhookURL = strings.TrimSpace(a.WebhookURL)
+	if a.TimeoutMS < 0 || a.TimeoutMS > 60000 {
+		return fmt.Errorf("alerts.timeout_ms must be between 0 and 60000")
+	}
+	if a.WebhookURL != "" {
+		u, err := url.Parse(a.WebhookURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return fmt.Errorf("alerts.webhook_url must be a valid http or https URL")
+		}
+	}
+	events := nonEmptyTrimmed(a.Events)
+	if len(events) > 0 {
+		out := make([]string, 0, len(events))
+		seen := make(map[string]bool, len(events))
+		for _, ev := range events {
+			ev = strings.ToLower(ev)
+			switch ev {
+			case "block", "warn", "error":
+				if !seen[ev] {
+					seen[ev] = true
+					out = append(out, ev)
+				}
+			default:
+				return fmt.Errorf("alerts.events: %q must be block, warn, or error", ev)
+			}
+		}
+		a.Events = out
+	} else if a.WebhookURL != "" {
+		a.Events = []string{"block"}
+	}
+	return nil
 }
 
 func nonEmptyTrimmed(in []string) []string {
@@ -126,8 +206,12 @@ func (cfg *veilConfig) configuredKey() ([]byte, error) {
 // actions returns the configured Action of each Kind, keyed by the Kind in
 // upper case.
 func (cfg *veilConfig) actions() (map[string]mask.Action, error) {
-	out := make(map[string]mask.Action, len(cfg.Actions))
-	for kind, action := range cfg.Actions {
+	return parseActionsMap(cfg.Actions)
+}
+
+func parseActionsMap(raw map[string]string) (map[string]mask.Action, error) {
+	out := make(map[string]mask.Action, len(raw))
+	for kind, action := range raw {
 		name := strings.ToUpper(strings.TrimSpace(kind))
 		if name == "" {
 			return nil, fmt.Errorf("actions: empty kind")
@@ -170,34 +254,95 @@ func resolveRulePath(pluginDir, path, field string) (string, error) {
 	return filepath.Join(pluginDir, path), nil
 }
 
-func (cfg *veilConfig) shouldSkip(model, requestedModel, format string) bool {
-	for _, m := range cfg.SkipModels {
-		trimmed := strings.TrimSpace(m)
-		if trimmed == "" {
-			continue
-		}
-		if (model != "" && strings.EqualFold(trimmed, model)) || (requestedModel != "" && strings.EqualFold(trimmed, requestedModel)) {
-			return true
+func normalizeFormat(format string) string {
+	f := strings.ToLower(strings.TrimSpace(format))
+	switch f {
+	case "anthropic":
+		return "claude"
+	case "chat-completions", "chat_completions", "openai-chat", "openai-chat-completions", "openai_chat_completions":
+		return "openai"
+	case "responses", "openai-responses", "openai_responses":
+		return "openai-response"
+	case "decisions", "openai_decisions":
+		return "openai-decisions"
+	case "gemini_cli":
+		return "gemini-cli"
+	default:
+		return f
+	}
+}
+
+// matchGlob matches a case-insensitive pattern supporting '*' (including '/')
+// and '?' wildcards.
+func matchGlob(pattern, value string) bool {
+	p := strings.ToLower(pattern)
+	s := strings.ToLower(value)
+	pi, si, starIdx, matchIdx := 0, 0, -1, 0
+	for si < len(s) {
+		if pi < len(p) && (p[pi] == '?' || p[pi] == s[si]) {
+			pi++
+			si++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
 		}
 	}
-	for _, f := range cfg.SkipFormats {
-		trimmed := strings.TrimSpace(f)
-		if trimmed == "" {
-			continue
-		}
-		if format != "" && strings.EqualFold(trimmed, format) {
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
+func matchesAnyModel(patterns []string, model, requestedModel string) bool {
+	for _, pat := range patterns {
+		if (model != "" && matchGlob(pat, model)) || (requestedModel != "" && matchGlob(pat, requestedModel)) {
 			return true
 		}
 	}
 	return false
 }
 
-func newDetector(pluginDir string, cfg veilConfig) (*detect.Detector, error) {
+func matchesAnyFormat(formats []string, normFormat string) bool {
+	if normFormat == "" {
+		return false
+	}
+	for _, f := range formats {
+		if normalizeFormat(f) == normFormat {
+			return true
+		}
+	}
+	return false
+}
+
+func (cfg *veilConfig) shouldSkip(model, requestedModel, format string) bool {
+	nf := normalizeFormat(format)
+	if len(cfg.SkipFormats) > 0 && matchesAnyFormat(cfg.SkipFormats, nf) {
+		return true
+	}
+	if len(cfg.Formats) > 0 && !matchesAnyFormat(cfg.Formats, nf) {
+		return true
+	}
+	if len(cfg.SkipModels) > 0 && matchesAnyModel(cfg.SkipModels, model, requestedModel) {
+		return true
+	}
+	if len(cfg.Models) > 0 && !matchesAnyModel(cfg.Models, model, requestedModel) {
+		return true
+	}
+	return false
+}
+
+func loadRuleSources(pluginDir string, cfg veilConfig) (rules []byte, extra []byte, source string, err error) {
 	tomlPath, embedded, err := cfg.resolveGitleaksPath(pluginDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, "", err
 	}
-	var source string
 	switch {
 	case embedded:
 		source = "embedded rules"
@@ -206,37 +351,53 @@ func newDetector(pluginDir string, cfg veilConfig) (*detect.Detector, error) {
 	default:
 		source = fmt.Sprintf("sidecar rules file %q", tomlPath)
 	}
-
-	rules := embeddedGitleaks
+	rules = embeddedGitleaks
 	if !embedded {
 		raw, err := os.ReadFile(tomlPath)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read %s: %w", source, err)
+			return nil, nil, "", fmt.Errorf("failed to read %s: %w", source, err)
 		}
 		rules = raw
-	}
-	opts := detect.Options{
-		Categories:    cfg.Categories,
-		Allow:         cfg.Allow,
-		DisabledRules: cfg.DisabledRules,
-	}
-	for _, t := range cfg.Terms {
-		opts.Terms = append(opts.Terms, detect.Term{Text: t.Term, AnyCase: t.AnyCase, WholeWord: t.WholeWord})
 	}
 	if cfg.RulesTOML != "" {
 		path, err := resolveRulePath(pluginDir, cfg.RulesTOML, "rules_toml")
 		if err != nil {
-			return nil, err
+			return nil, nil, "", err
 		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read rules_toml %q: %w", path, err)
+			return nil, nil, "", fmt.Errorf("failed to read rules_toml %q: %w", path, err)
 		}
-		opts.ExtraRules = raw
+		extra = raw
+	}
+	return rules, extra, source, nil
+}
+
+func buildDetectorFromSources(rules, extra []byte, source string, categories map[string]bool, terms []termConfig, allow, disabled []string) (*detect.Detector, error) {
+	opts := detect.Options{
+		Categories:    categories,
+		Allow:         allow,
+		DisabledRules: disabled,
+		ExtraRules:    extra,
+	}
+	for _, t := range terms {
+		opts.Terms = append(opts.Terms, detect.Term{Text: t.Term, AnyCase: t.AnyCase, WholeWord: t.WholeWord})
 	}
 	d, err := detect.New(rules, opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create the detector from %s: %w", source, err)
+	}
+	return d, nil
+}
+
+func newDetector(pluginDir string, cfg veilConfig) (*detect.Detector, error) {
+	rules, extra, source, err := loadRuleSources(pluginDir, cfg)
+	if err != nil {
+		return nil, err
+	}
+	d, err := buildDetectorFromSources(rules, extra, source, cfg.Categories, cfg.Terms, cfg.Allow, cfg.DisabledRules)
+	if err != nil {
+		return nil, err
 	}
 	loaded, skipped := d.Stats()
 	pluginLog(context.Background(), logLevelInfo, fmt.Sprintf("veil loaded %d rules, %d skipped", loaded, skipped), map[string]any{

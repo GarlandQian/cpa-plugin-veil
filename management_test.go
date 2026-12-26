@@ -15,8 +15,8 @@ import (
 
 	"github.com/GarlandQian/cpa-plugin-veil/internal/records"
 	"github.com/GarlandQian/cpa-plugin-veil/internal/vault"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func manage(t *testing.T, p *veilPlugin, method, path string, query url.Values, body string) (int, map[string]any, string) {
@@ -38,8 +38,14 @@ func TestManagementRoutesFollowThePluginID(t *testing.T) {
 		"":                            "/v0/management/plugins/veil/summary",
 	} {
 		reg := managementRoutes(base)
-		if len(reg.Routes) != 6 || reg.Routes[0].Path != want {
+		if len(reg.Routes) != 8 || reg.Routes[0].Path != want {
 			t.Errorf("%q: routes %+v", base, reg.Routes)
+		}
+		if reg.Routes[6].Method != http.MethodGet || reg.Routes[6].Path != strings.TrimSuffix(want, "summary")+"status" {
+			t.Errorf("%q: status route does not follow plugin prefix: %+v", base, reg.Routes)
+		}
+		if reg.Routes[7].Method != http.MethodGet || reg.Routes[7].Path != strings.TrimSuffix(want, "summary")+"metrics" {
+			t.Errorf("%q: metrics route does not follow plugin prefix: %+v", base, reg.Routes)
 		}
 		if reg.Routes[3].Method != http.MethodGet || reg.Routes[3].Path != strings.TrimSuffix(want, "summary")+"record-values" {
 			t.Errorf("%q: original-value route does not follow the authenticated plugin prefix", base)
@@ -185,7 +191,7 @@ func TestManagementThroughTheABI(t *testing.T) {
 	}
 	out, errCall := seamCall(ctx, runtime, pluginabi.MethodManagementRegister, reqRaw)
 	result(out, errCall, &reg)
-	if len(reg.Routes) != 6 || reg.Routes[0].Method != http.MethodGet || reg.Resources[0].Menu != recordsMenu {
+	if len(reg.Routes) != 8 || reg.Routes[0].Method != http.MethodGet || reg.Resources[0].Menu != recordsMenu {
 		t.Fatalf("registration = %+v", reg)
 	}
 

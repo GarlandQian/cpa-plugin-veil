@@ -8,21 +8,22 @@ import (
 	"sync"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // pluginRuntime admits calls into one instance. Registration and reconfigure
 // serialize with disposal; ordinary calls keep the policy view they began
 // with. Only native init creates a replacement runtime after shutdown.
 type pluginRuntime struct {
-	mu        sync.Mutex
-	configure sync.Mutex
-	once      sync.Once
-	closed    bool
-	inFlight  sync.WaitGroup
-	instance  *pluginInstance
-	plugin    *veilPlugin
+	mu         sync.Mutex
+	configure  sync.Mutex
+	once       sync.Once
+	closed     bool
+	abiVersion uint32
+	inFlight   sync.WaitGroup
+	instance   *pluginInstance
+	plugin     *veilPlugin
 }
 
 func (r *pluginRuntime) begin() (*veilPlugin, func(), error) {
@@ -57,28 +58,40 @@ func (r *pluginRuntime) close() {
 }
 
 func (r *pluginRuntime) register(ctx context.Context, method string, request []byte) ([]byte, error) {
+	var req abiLifecycleRequest
+	if err := json.Unmarshal(request, &req); err != nil {
+		return nil, err
+	}
+	reg, err := r.registerRequest(ctx, method, req)
+	if err != nil {
+		return nil, err
+	}
+	return abiOKEnvelope(reg)
+}
+
+func (r *pluginRuntime) registerRequest(ctx context.Context, method string, req abiLifecycleRequest) (abiRegistration, error) {
 	r.configure.Lock()
 	defer r.configure.Unlock()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return nil, fmt.Errorf("veil plugin is shutting down")
+		return abiRegistration{}, fmt.Errorf("veil plugin is shutting down")
 	}
 	if r.instance == nil {
 		r.instance = &pluginInstance{}
 	}
 	previous, instance := r.plugin, r.instance
-	r.mu.Unlock()
-	var req abiLifecycleRequest
-	if err := json.Unmarshal(request, &req); err != nil {
-		return nil, err
+	abiVer := r.abiVersion
+	if abiVer == 0 {
+		abiVer = 1
 	}
+	r.mu.Unlock()
 	plugin, err := instance.configure(req.ConfigYAML, req.PluginDir)
 	// A close that began during construction wins, even if the build failed.
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return nil, fmt.Errorf("veil plugin is shutting down")
+		return abiRegistration{}, fmt.Errorf("veil plugin is shutting down")
 	}
 	if err != nil {
 		r.mu.Unlock()
@@ -86,17 +99,19 @@ func (r *pluginRuntime) register(ctx context.Context, method string, request []b
 		// previous valid view and make the rejected config visible in the log.
 		if method == pluginabi.MethodPluginReconfigure && previous != nil {
 			pluginLog(ctx, logLevelError, "veil rejected new config, still using the previous valid config: "+err.Error(), map[string]any{"error": err.Error()})
-			return abiOKEnvelope(newABIRegistration(pluginMetadata(), req.SchemaVersion))
+			return newABIRegistration(pluginMetadata(), req.SchemaVersion), nil
 		}
-		return nil, err
+		return abiRegistration{}, err
 	}
 	plugin.hostTooOld = hostTooOld(req.SchemaVersion)
+	plugin.schemaVersion = schemaFor(req.SchemaVersion)
+	plugin.abiVersion = abiVer
 	r.plugin = plugin
 	r.mu.Unlock()
 	if plugin.hostTooOld != "" {
 		pluginLog(ctx, logLevelError, "veil will stop every request: "+plugin.hostTooOld, nil)
 	}
-	return abiOKEnvelope(newABIRegistration(pluginMetadata(), req.SchemaVersion))
+	return newABIRegistration(pluginMetadata(), req.SchemaVersion), nil
 }
 
 // answer is the Host seam: it takes a call of the Host and always returns the
@@ -115,7 +130,7 @@ func (r *pluginRuntime) answer(ctx context.Context, method string, request []byt
 	switch method {
 	case pluginabi.MethodRequestInterceptBefore, pluginabi.MethodRequestInterceptAfter:
 		return r.stopUnmasked(ctx, method, request, err)
-	case methodRequestComplete:
+	case methodRequestComplete, pluginabi.MethodPluginQuiesce:
 		// With no instance there is nothing to release, and the Host would
 		// only log a failure for every request.
 		out, _ := abiOKEnvelope(struct{}{})
@@ -193,6 +208,8 @@ func (r *pluginRuntime) handle(ctx context.Context, method string, request []byt
 	switch method {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
 		return r.register(ctx, method, request)
+	case pluginabi.MethodPluginQuiesce:
+		return abiOKEnvelope(struct{}{})
 	}
 
 	p, done, errPlugin := r.begin()

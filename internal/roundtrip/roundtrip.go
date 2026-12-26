@@ -51,6 +51,16 @@ type Trips struct {
 	now       func() time.Time
 	vault     *vault.Vault
 	restorer  *restore.Restorer
+	onSettle  atomic.Pointer[func(back, unrestored map[string]int, isStream bool)]
+}
+
+// SetOnSettle registers a callback invoked once per Round trip when a response finishes.
+func (t *Trips) SetOnSettle(fn func(back, unrestored map[string]int, isStream bool)) {
+	if fn == nil {
+		t.onSettle.Store(nil)
+		return
+	}
+	t.onSettle.Store(&fn)
 }
 
 // New returns Trips that restore from v.
@@ -78,6 +88,7 @@ type trip struct {
 	answered bool // a response began
 	begun    bool // its stream began
 	over     bool // its stream ended
+	binary   bool // response is binary media; pass chunks through untouched
 	next     int  // the index of the chunk to come
 	stream   *restore.Stream
 	tally    restore.Tally // what the response put back before this stream
@@ -208,7 +219,7 @@ func (t *Trips) Respond(scope, requestID string, body []byte) []byte {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.settled || !r.recorded {
+	if r.settled || (!r.recorded && r.owner.onSettle.Load() == nil) {
 		return t.restorer.BodyTally(scope, body, nil)
 	}
 	out := t.restorer.BodyTally(scope, body, &r.tally)
@@ -220,13 +231,23 @@ func (t *Trips) Respond(scope, requestID string, body []byte) []byte {
 // Open starts the stream of a request's response, with the header-only call
 // that comes before its chunks. Opening it again starts the stream over.
 func (t *Trips) Open(scope, requestID string) {
+	t.open(scope, requestID, false)
+}
+
+// OpenBinary marks the stream of a request's response as binary so subsequent
+// chunks pass through untouched without allocating a stream restorer.
+func (t *Trips) OpenBinary(scope, requestID string) {
+	t.open(scope, requestID, true)
+}
+
+func (t *Trips) open(scope, requestID string, binary bool) {
 	r, _ := t.trip(scope, requestID, true, false)
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.begin(0)
+	r.begin(0, binary)
 }
 
 // Chunk returns what to send in place of one chunk of a streamed response,
@@ -246,13 +267,13 @@ func (t *Trips) Chunk(scope, requestID string, index int, body []byte) []byte {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if !r.begun {
-			r.begin(index)
+			r.begin(index, false)
 		}
 		if r.over || index != r.next {
 			return nil, false
 		}
 		r.next++
-		if r.stream == nil || len(body) == 0 {
+		if r.binary || r.stream == nil || len(body) == 0 {
 			return body, true
 		}
 		out, done := r.stream.Chunk(body)
@@ -368,12 +389,12 @@ func (t *Trips) alone(scope string, body []byte) []byte {
 
 // begin starts the stream of the response at the chunk next, keeping what a
 // stream before it put back; mu is held.
-func (r *trip) begin(next int) {
+func (r *trip) begin(next int, binary bool) {
 	if r.stream != nil {
 		r.tally.Add(r.stream.Tally())
 	}
-	r.answered, r.begun, r.over, r.next, r.stream = true, true, false, next, nil
-	if r.recorded || r.owner.vault.HasScope(r.scope) {
+	r.answered, r.begun, r.over, r.binary, r.next, r.stream = true, true, false, binary, next, nil
+	if !binary && (r.recorded || r.owner.vault.HasScope(r.scope)) {
 		r.stream = r.owner.restorer.NewStream(r.scope, true)
 	}
 }
@@ -392,11 +413,17 @@ func (r *trip) settle() {
 		return
 	}
 	r.settled = true
-	if !r.recorded || !r.answered {
+	if !r.answered {
 		return
 	}
 	if r.stream != nil {
 		r.tally.Add(r.stream.Tally())
+	}
+	if fn := r.owner.onSettle.Load(); fn != nil {
+		(*fn)(r.tally.Back, r.tally.Unrestored, r.begun)
+	}
+	if !r.recorded {
+		return
 	}
 	r.ref.Restore(r.tally.Back, r.tally.Unrestored)
 }

@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"github.com/GarlandQian/cpa-plugin-veil/internal/records"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const (
@@ -266,8 +266,8 @@ func TestAFailedRequestToldNothingOfWhy(t *testing.T) {
 // cut a Placeholder apart.
 func TestRoundTripAtTheHostSeam(t *testing.T) {
 	h := newFakeHost(t, hostV8)
-	if h.schema != veilSchemaVersion {
-		t.Fatalf("registered with schema %d, want %d", h.schema, veilSchemaVersion)
+	if h.schema != schemaFor(hostV8.schema) {
+		t.Fatalf("registered with schema %d, want %d", h.schema, schemaFor(hostV8.schema))
 	}
 	r := h.send("k", seamBody)
 	if strings.Contains(string(r.upstream), seamEmail) {

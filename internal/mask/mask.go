@@ -39,12 +39,13 @@ var ErrMalformed = errors.New("request body is not valid JSON")
 
 // Masker masks requests with one detector, one vault and one set of Actions.
 type Masker struct {
-	detector *detect.Detector
-	vault    *vault.Vault
-	sent     *sentForms
-	actions  map[string]Action
-	hasBlock bool
-	hasWarn  bool
+	detector  *detect.Detector
+	vault     *vault.Vault
+	sent      *sentForms
+	actions   map[string]Action
+	policyKey string
+	hasBlock  bool
+	hasWarn   bool
 	// values says Report.Values is wanted, for a Masking record
 	values bool
 }
@@ -58,6 +59,12 @@ func New(d *detect.Detector, v *vault.Vault) *Masker {
 // say (Mask where they say nothing) and shares m's vault and Sent forms, for
 // a config reload.
 func (m *Masker) WithPolicy(d *detect.Detector, actions map[string]Action) *Masker {
+	return m.WithPolicyKey(d, actions, "")
+}
+
+// WithPolicyKey returns a Masker like WithPolicy, isolating Sent forms by
+// policyKey when non-empty while sharing m's vault and Sent forms store.
+func (m *Masker) WithPolicyKey(d *detect.Detector, actions map[string]Action, policyKey string) *Masker {
 	var hasBlock, hasWarn bool
 	for _, a := range actions {
 		switch a {
@@ -68,13 +75,14 @@ func (m *Masker) WithPolicy(d *detect.Detector, actions map[string]Action) *Mask
 		}
 	}
 	return &Masker{
-		detector: d,
-		vault:    m.vault,
-		sent:     m.sent,
-		actions:  actions,
-		hasBlock: hasBlock,
-		hasWarn:  hasWarn,
-		values:   m.values,
+		detector:  d,
+		vault:     m.vault,
+		sent:      m.sent,
+		actions:   actions,
+		policyKey: policyKey,
+		hasBlock:  hasBlock,
+		hasWarn:   hasWarn,
+		values:    m.values,
 	}
 }
 
@@ -238,7 +246,7 @@ func (m *Masker) Mask(scope string, body []byte) ([]byte, Report, error) {
 		if len(f.Text) < minFieldLen {
 			continue
 		}
-		keys[i] = sentKey(sha, scope, f.Text)
+		keys[i] = sentKey(sha, m.policyKey, scope, f.Text)
 		if frozen, ok := m.sent.get(keys[i]); ok {
 			spans[i] = frozen
 			continue
@@ -297,7 +305,7 @@ func (m *Masker) Mask(scope string, body []byte) ([]byte, Report, error) {
 		var known []span
 		for _, k := range matches {
 			// A value allowed since it became Known is let through too.
-			if !m.detector.Allowed(f.Text[k.Start:k.End]) {
+			if !m.detector.AllowedKind(detect.Kind(k.Kind), f.Text[k.Start:k.End]) {
 				known = append(known, span{k.Start, k.End, k.Kind, RuleKnown})
 			}
 		}
@@ -436,8 +444,12 @@ func (m *Masker) notStandIns(scope, text string, hits []span) []span {
 	return out
 }
 
-func sentKey(h hash.Hash, scope, text string) [sha256.Size]byte {
+func sentKey(h hash.Hash, policyKey, scope, text string) [sha256.Size]byte {
 	h.Reset()
+	if policyKey != "" {
+		h.Write(unsafe.Slice(unsafe.StringData(policyKey), len(policyKey)))
+		h.Write([]byte{0})
+	}
 	h.Write(unsafe.Slice(unsafe.StringData(scope), len(scope)))
 	h.Write([]byte{0})
 	h.Write(unsafe.Slice(unsafe.StringData(text), len(text)))
@@ -497,9 +509,11 @@ func merge(hits, known []span) []span {
 // sentForms remembers, per Caller scope and text, the spans a text was
 // masked at the first time it went upstream, in two bounded generations.
 type sentForms struct {
-	mu   sync.RWMutex
-	cur  map[[sha256.Size]byte][]span
-	prev map[[sha256.Size]byte][]span
+	mu    sync.RWMutex
+	cur   map[[sha256.Size]byte][]span
+	prev  map[[sha256.Size]byte][]span
+	dir   string
+	dirty atomic.Bool
 }
 
 // sentGenSize is how many texts one generation holds.
@@ -540,4 +554,5 @@ func (s *sentForms) store(key [sha256.Size]byte, spans []span) {
 		s.cur = make(map[[sha256.Size]byte][]span, sentGenSize)
 	}
 	s.cur[key] = spans
+	s.dirty.Store(true)
 }

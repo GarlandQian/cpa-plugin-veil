@@ -52,16 +52,19 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	wire "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi/v2"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
 
 var veilABIState = struct {
 	sync.RWMutex
 	host      *C.cliproxy_host_api
+	hostV2    atomic.Pointer[wire.HostClient]
 	runtime   *pluginRuntime
 	lifecycle sync.Mutex // serializes native init and shutdown
 }{}
@@ -98,6 +101,7 @@ type abiRequestInterceptRequest struct {
 	RequestedModel string
 	Headers        http.Header
 	Body           []byte
+	CallerScope    string
 	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
@@ -112,22 +116,26 @@ type abiRequestInterceptResponse struct {
 }
 
 type abiResponseInterceptRequest struct {
-	RequestID      string
-	RequestHeaders http.Header
-	Body           []byte
-	HostCallbackID string `json:"host_callback_id,omitempty"`
-	scope          string
-	hasScope       bool
+	RequestID           string
+	RequestHeaders      http.Header
+	Body                []byte
+	CallerScope         string
+	ResponseContentType string
+	HostCallbackID      string `json:"host_callback_id,omitempty"`
+	scope               string
+	hasScope            bool
 }
 
 type abiStreamChunkInterceptRequest struct {
-	RequestID      string
-	RequestHeaders http.Header
-	Body           []byte
-	ChunkIndex     int
-	HostCallbackID string `json:"host_callback_id,omitempty"`
-	scope          string
-	hasScope       bool
+	RequestID           string
+	RequestHeaders      http.Header
+	Body                []byte
+	ChunkIndex          int
+	CallerScope         string
+	ResponseContentType string
+	HostCallbackID      string `json:"host_callback_id,omitempty"`
+	scope               string
+	hasScope            bool
 }
 
 // abiRequestCompletion is the Host's word that it is done with a request,
@@ -146,11 +154,13 @@ type abiRegistration struct {
 }
 
 type abiCapabilities struct {
-	RequestInterceptor     bool `json:"request_interceptor"`
-	ResponseInterceptor    bool `json:"response_interceptor"`
-	StreamChunkInterceptor bool `json:"response_stream_interceptor"`
-	RequestLifecycle       bool `json:"request_lifecycle_plugin"`
-	ManagementAPI          bool `json:"management_api"`
+	RequestInterceptor                       bool `json:"request_interceptor"`
+	ResponseInterceptor                      bool `json:"response_interceptor"`
+	ResponseInterceptorOmitRequestBodies     bool `json:"response_interceptor_omit_request_bodies,omitempty"`
+	StreamChunkInterceptor                   bool `json:"response_stream_interceptor"`
+	StreamChunkOmitRequestBodiesOnHeaderInit bool `json:"stream_chunk_omit_request_bodies_on_header_init,omitempty"`
+	RequestLifecycle                         bool `json:"request_lifecycle_plugin"`
+	ManagementAPI                            bool `json:"management_api"`
 }
 
 type abiHostLogRequest struct {
@@ -208,6 +218,17 @@ func pluginLog(ctx context.Context, level, message string, fields map[string]any
 }
 
 func hostLog(callbackID, level, message string, fields map[string]any) bool {
+	if client := veilABIState.hostV2.Load(); client != nil {
+		req := abiHostLogRequest{
+			HostCallbackID: callbackID,
+			Level:          level,
+			Message:        message,
+			Fields:         fields,
+		}
+		if err := client.Do(pluginabi.MethodHostLog, req, nil, false); err == nil {
+			return true
+		}
+	}
 	veilABIState.RLock()
 	host := veilABIState.host
 	veilABIState.RUnlock()
@@ -272,7 +293,8 @@ func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_a
 	}
 	veilABIState.Lock()
 	veilABIState.host = host
-	veilABIState.runtime = &pluginRuntime{}
+	veilABIState.hostV2.Store(nil)
+	veilABIState.runtime = &pluginRuntime{abiVersion: 1}
 	veilABIState.Unlock()
 
 	plugin.abi_version = C.uint32_t(pluginabi.ABIVersion)
@@ -321,6 +343,7 @@ func VeilPluginShutdown() {
 	}
 	veilABIState.Lock()
 	veilABIState.runtime, veilABIState.host = nil, nil
+	veilABIState.hostV2.Store(nil)
 	veilABIState.Unlock()
 }
 
@@ -332,46 +355,56 @@ func answerHost(ctx context.Context, method string, request []byte) []byte {
 	return runtime.answer(ctx, method, request)
 }
 
-// veilSchemaVersion is the plugin schema Veil speaks, which every CPA v8
-// offers. From 3 on, a stream's payload chunks come without the request bodies
-// and from 5 on without the chunks before them, which a host otherwise
-// copies and encodes into every chunk, megabytes each for an agent's long
-// history; Veil knows a stream by its request ID instead. From 6 on CPA
-// would stop escaping management answers, which the records page undoes.
-const veilSchemaVersion = 5
+// minSchemaVersion is the lowest plugin schema Veil accepts (every CPA v8
+// offers at least 5). maxSchemaVersion follows the linked CLIProxyAPI v8 SDK.
+const minSchemaVersion uint32 = 5
+const maxSchemaVersion uint32 = pluginabi.SchemaVersion
 
 // originalSchemaVersion is the schema of a Host that offers none.
-const originalSchemaVersion = 1
+const originalSchemaVersion uint32 = 1
 
-// schemaFor is the schema Veil registers with on a Host that offers host. A
-// Host that does not have Veil's still gets a registration, in the schema it
-// is sure to take: without one it would run with no Veil and send every
-// request as it came, and with one Veil stops them (ADR-0002).
+// schemaFor negotiates the schema Veil registers with on a Host that offers
+// host. A Host that does not meet minSchemaVersion still gets a registration
+// in originalSchemaVersion so Veil can fail closed instead of letting the Host
+// skip it (ADR-0002).
 func schemaFor(host uint32) uint32 {
-	if host < veilSchemaVersion {
+	if host < minSchemaVersion {
 		return originalSchemaVersion
 	}
-	return veilSchemaVersion
+	if host > maxSchemaVersion {
+		return maxSchemaVersion
+	}
+	return host
 }
 
 // hostTooOld says why Veil stops every request of a Host that offers schema
 // host, and nothing for a Host Veil works with.
 func hostTooOld(host uint32) string {
-	if host >= veilSchemaVersion {
+	if host >= minSchemaVersion {
 		return ""
 	}
 	offers := "no plugin schema"
 	if host > 0 {
 		offers = fmt.Sprintf("plugin schema %d", host)
 	}
-	return fmt.Sprintf("this CLIProxyAPI offers %s and Veil needs %d, which CLIProxyAPI v8 has; upgrade CLIProxyAPI", offers, veilSchemaVersion)
+	return fmt.Sprintf("this CLIProxyAPI offers %s and Veil needs %d, which CLIProxyAPI v8 has; upgrade CLIProxyAPI", offers, minSchemaVersion)
 }
 
 func newABIRegistration(metadata pluginapi.Metadata, hostSchema uint32) abiRegistration {
+	schema := schemaFor(hostSchema)
+	omitBodies := schema >= pluginabi.SchemaVersionResponseInterceptorOmitRequestBodies
 	return abiRegistration{
-		SchemaVersion: schemaFor(hostSchema),
+		SchemaVersion: schema,
 		Metadata:      metadata,
-		Capabilities:  abiCapabilities{RequestInterceptor: true, ResponseInterceptor: true, StreamChunkInterceptor: true, RequestLifecycle: true, ManagementAPI: true},
+		Capabilities: abiCapabilities{
+			RequestInterceptor:                       true,
+			ResponseInterceptor:                      true,
+			ResponseInterceptorOmitRequestBodies:     omitBodies,
+			StreamChunkInterceptor:                   true,
+			StreamChunkOmitRequestBodiesOnHeaderInit: omitBodies,
+			RequestLifecycle:                         true,
+			ManagementAPI:                            true,
+		},
 	}
 }
 

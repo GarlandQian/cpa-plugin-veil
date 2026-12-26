@@ -37,6 +37,7 @@ const (
 	KindHostname   Kind = "HOSTNAME"
 	KindIP         Kind = "IP"
 	KindBucket     Kind = "BUCKET"
+	KindUSCC       Kind = "USCC"
 	KindTerm       Kind = "TERM"
 )
 
@@ -69,6 +70,7 @@ var Categories = []Category{
 	{ID: "userhost", Kinds: []Kind{KindUsername, KindHostname}},
 	{ID: "ip", Kinds: []Kind{KindIP}},
 	{ID: "bucket", Kinds: []Kind{KindBucket}},
+	{ID: "uscc", Kinds: []Kind{KindUSCC}},
 }
 
 // Term is a word the user lists to be masked wherever it appears.
@@ -110,12 +112,14 @@ type span struct {
 
 // Detector holds the compiled rules and the user's settings.
 type Detector struct {
-	secrets   *secretDetector
-	rules     []rule
-	prefilter *rulePrefilter
-	cats      map[string]bool
-	terms     []termRule
-	allow     map[string]bool
+	secrets    *secretDetector
+	rules      []rule
+	prefilter  *rulePrefilter
+	cats       map[string]bool
+	terms      []termRule
+	allow      map[string]bool
+	allowGlobs []string
+	gitleaks   map[string]bool
 	// user are the rules the user wrote, which the guards leave alone
 	user  map[string]bool
 	cache *hitCache
@@ -151,6 +155,7 @@ func New(rules []byte, opts Options) (*Detector, error) {
 		return nil, err
 	}
 	d.secrets = sd
+	d.gitleaks = sd.gitleaks
 	for id := range sd.user {
 		d.user[id] = true
 	}
@@ -182,6 +187,19 @@ func New(rules []byte, opts Options) (*Detector, error) {
 	}
 	for _, v := range opts.Allow {
 		if v = strings.TrimSpace(v); v != "" {
+			if strings.ContainsRune(v, '*') {
+				nonStar := 0
+				for _, r := range v {
+					if r != '*' {
+						nonStar++
+					}
+				}
+				if nonStar < 4 {
+					return nil, fmt.Errorf("allow: wildcard pattern %q must have at least 4 non-wildcard characters", v)
+				}
+				d.allowGlobs = append(d.allowGlobs, strings.ToLower(v))
+				continue
+			}
 			d.allow[strings.ToLower(v)] = true
 		}
 	}
@@ -225,9 +243,77 @@ func (d *Detector) DetectField(name, text string) []Hit {
 	return d.Detect(text)
 }
 
-// Allowed says v is one of the values the allow option lets through.
+// Allowed says v is one of the exact values the allow option lets through.
 func (d *Detector) Allowed(v string) bool {
 	return d.allow[strings.ToLower(strings.TrimSpace(v))]
+}
+
+// AllowedFor checks exact allow entries for all kinds/rules and wildcard
+// allow patterns for non-critical detections (never terms, private keys,
+// vendor-* rules, or built-in gitleaks rules).
+func (d *Detector) AllowedFor(kind Kind, rule, v string) bool {
+	lower := strings.ToLower(strings.TrimSpace(v))
+	if d.allow[lower] {
+		return true
+	}
+	if len(d.allowGlobs) == 0 || !d.wildcardAllowable(kind, rule) {
+		return false
+	}
+	return matchAnyGlob(d.allowGlobs, lower)
+}
+
+// AllowedKind checks exact allow entries and, for non-secret/non-term kinds,
+// wildcard allow patterns (used when re-checking Known values).
+func (d *Detector) AllowedKind(kind Kind, v string) bool {
+	lower := strings.ToLower(strings.TrimSpace(v))
+	if d.allow[lower] {
+		return true
+	}
+	if len(d.allowGlobs) == 0 || kind == KindTerm || kind == KindPrivateKey || kind == KindSecret {
+		return false
+	}
+	return matchAnyGlob(d.allowGlobs, lower)
+}
+
+func (d *Detector) wildcardAllowable(kind Kind, rule string) bool {
+	if rule == "term" || kind == KindPrivateKey || strings.HasPrefix(rule, "vendor-") {
+		return false
+	}
+	return !d.gitleaks[rule]
+}
+
+func matchAnyGlob(patterns []string, value string) bool {
+	for _, pat := range patterns {
+		if matchStarGlob(pat, value) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchStarGlob matches a lowered '*' wildcard pattern against a lowered string.
+func matchStarGlob(p, s string) bool {
+	pi, si, starIdx, matchIdx := 0, 0, -1, 0
+	for si < len(s) {
+		if pi < len(p) && p[pi] == s[si] {
+			pi++
+			si++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
 }
 
 // detect runs every layer on text, bypassing the cache.
@@ -243,10 +329,10 @@ func (d *Detector) detect(text string) []Hit {
 	}
 	spans = d.guard(text, spans)
 	spans = append(spans, d.findTerms(text)...)
-	if len(d.allow) > 0 {
+	if len(d.allow) > 0 || len(d.allowGlobs) > 0 {
 		kept := spans[:0]
 		for _, s := range spans {
-			if !d.allow[strings.ToLower(text[s.start:s.end])] {
+			if !d.AllowedFor(s.kind, s.rule, text[s.start:s.end]) {
 				kept = append(kept, s)
 			}
 		}

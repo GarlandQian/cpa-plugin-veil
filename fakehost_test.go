@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // hostProfile is what a CPA release does at the Host seam. Veil never asks
@@ -63,7 +63,7 @@ type fakeRequest struct {
 
 // hostOf is a CPA v8 at the seam of p, for a test that set p up itself.
 func hostOf(t testing.TB, p *veilPlugin) *fakeHost {
-	return &fakeHost{t: t, profile: hostV8, runtime: &pluginRuntime{plugin: p}, schema: veilSchemaVersion}
+	return &fakeHost{t: t, profile: hostV8, runtime: &pluginRuntime{plugin: p}, schema: schemaFor(hostV8.schema)}
 }
 
 // seamCall is one call of a test that drives the seam by hand; a failure
@@ -269,7 +269,7 @@ func (h *fakeHost) open(r *fakeRequest) *fakeStream {
 // send delivers one chunk. A hook that failed leaves it as it came.
 func (s *fakeStream) send(chunk string) {
 	s.h.t.Helper()
-	call := s.h.responseCall(s.r, s.h.schema < veilSchemaVersion)
+	call := s.h.responseCall(s.r, s.h.schema < minSchemaVersion)
 	call["ChunkIndex"], call["Body"] = s.next, []byte(chunk)
 	s.next++
 	var out pluginapi.StreamChunkInterceptResponse

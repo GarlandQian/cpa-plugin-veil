@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/GarlandQian/cpa-plugin-veil/internal/vault"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )

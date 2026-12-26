@@ -194,10 +194,14 @@ Plugin fields:
 | `disabled_rules`| array  | `[]`    | Rule IDs to turn off.                                                                        |
 | `categories`    | object | `{}`    | Categories to turn on or off; see [Rules](#rules).                                           |
 | `terms`         | array  | `[]`    | Words always masked, as `TERM`.                                                              |
-| `allow`         | array  | `[]`    | Values never masked, Known values included.                                                  |
+| `allow`         | array  | `[]`    | Values never masked (exact case-insensitive, or `*` wildcard with at least 4 non-`*` characters for non-secret/non-term detections). |
 | `actions`       | object | `{}`    | What to do with each kind (`EMAIL`, `SECRET`, ...): `mask` (default), `block` or `warn`.     |
-| `skip_models`   | array  | `[]`    | Models that should skip masking.                                                             |
-| `skip_formats`  | array  | `[]`    | Source formats that should skip masking.                                                     |
+| `models`        | array  | `[]`    | Model names or glob patterns (`*`, `?`) to mask (empty: all models).                         |
+| `skip_models`   | array  | `[]`    | Models or glob patterns (`*`, `?`) that should skip masking.                                 |
+| `formats`       | array  | `[]`    | Source formats (aliases supported) to mask (empty: all formats).                             |
+| `skip_formats`  | array  | `[]`    | Source formats (aliases supported) that should skip masking.                                 |
+| `policies`      | array  | `[]`    | Tiered policy overlays matched in order (`name`, `models`, `skip_models`, `formats`, `skip_formats`, `categories`, `actions`, `terms`, `allow`, `disabled_rules`). |
+| `alerts`        | object | `{}`    | Async zero-plaintext webhook alerts (`webhook_url`, `events`: `block`/`warn`/`error`, `timeout_ms`, `headers`). |
 | `records`       | bool   | `true`  | Keep a Masking record of each request with a value masked, warned about or blocked, never the value itself; on disk only under `base_dir`, or the plugin directory where CPA loads the library from it |
 
 When `gitleaks_toml` is empty and no `rules/gitleaks.toml` sidecar file exists in the resolved base directory,
@@ -463,10 +467,7 @@ last four characters, and "Default caller" for requests without a key. Veil keep
 - Memory holds the newest 1000 records, the newest 400 of them with context (40 characters either side of each
   value's first Placeholder); context is in memory only. This safe preview hides every detected value, including
   values sent as written under `warn`, so it is not always the exact text sent upstream.
-- With a persistent directory, records also go to `veil-records/` there, a file a day with mode 0600, kept 30 days and
-  100 MB in all, without context. The directory is `base_dir`, or without it the plugin library's directory where
-  CLIProxyAPI loads the library in place. Where it loads a temporary copy, records without `base_dir` live in memory
-  and are gone when CPA restarts.
+- With a persistent directory, records go to `veil-records/` there (a file a day, mode 0600, kept 30 days and 100 MB in all, without context) and hashed Sent-form span offsets go to `veil.sent` (zero plaintext, mode 0600) so frozen prompt prefixes survive restarts too. The directory is `base_dir`, or without it the plugin library's directory where CLIProxyAPI loads the library in place. Where it loads a temporary copy, both stay in memory only and are gone when CPA restarts.
 - Changing `base_dir` finishes records already accepted in the old directory; later records use the new one.
   Restore counts follow their original record, even if its response finishes after the switch. The page shows
   only the current directory. Old files stay in place, and clearing the page does not delete them. With a file
@@ -497,11 +498,13 @@ no data and reads the records from Management API routes behind the management k
 | Route | What it does |
 |---|---|
 | `GET /v0/management/plugins/veil/summary?days=7` | A summary of the last days (1 to 30) |
-| `GET /v0/management/plugins/veil/records` | The records, each with a `glimpse` of its context, with `before`, `limit`, `kind`, `caller`, `model`, `action`, `stopped=1` |
+| `GET /v0/management/plugins/veil/records` | The records, each with a `glimpse` of its context, with `before`, `limit`, `kind`, `caller`, `model`, `action`, `stopped=1`, `new=1`, `unrestored=1` |
 | `GET /v0/management/plugins/veil/record?key=` | One record, with its context and what was restored |
 | `GET /v0/management/plugins/veil/record-values?key=` | Available originals for one existing record, as `{"values": {"placeholder": "original"}}`; missing mappings are omitted, responses use `Cache-Control: no-store` |
 | `POST /v0/management/plugins/veil/clear` | Clears the records |
-| `POST /v0/management/plugins/veil/preview` | Previews `{"text": "..."}`, up to 64 KB |
+| `POST /v0/management/plugins/veil/preview` | Dry-runs `{"text": "...", "mode": "text|json", "model": "...", "format": "...", "override": {...}}`, up to 64 KB |
+| `GET /v0/management/plugins/veil/status` | Runtime, ABI/schema, persistence (`key`/`veil.sent`/`vault`), policy, telemetry, and webhook alert snapshot |
+| `GET /v0/management/plugins/veil/metrics` | Prometheus `0.0.4` metrics |
 
 Opened from CPA-Manager-Plus, the page reads the management key the panel saved ("remember" on) and follows the
 panel's theme and language; without a saved key it asks for one, kept for that tab only.
@@ -526,6 +529,7 @@ Detections are grouped in categories, each switched on or off as a whole with `c
 | `userhost` | `USERNAME`, `HOSTNAME`                 | off     | `user@host` in shell prompts and ssh/scp/rsync commands, `hostname:` and `User:` lines    |
 | `ip`       | `IP`                                   | off     | Public IPv4 and IPv6 addresses; never private, loopback, link-local, CGNAT, documentation addresses or public DNS resolvers |
 | `bucket`   | `BUCKET`                               | off     | Cloud storage buckets in `s3://`, `gs://` and similar URLs and hosts                     |
+| `uscc`     | `USCC`                                 | off     | Chinese Unified Social Credit Codes (GB 32100-2015) with valid check digit               |
 
 The `home`, `userhost`, `ip` and `bucket` categories are off by default because home folders and hosts appear in
 nearly every coding request and the model has to copy them exactly.

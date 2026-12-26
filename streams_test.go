@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // openStream opens the stream of a request of its own, as CPA hands it over:
@@ -198,14 +198,14 @@ func TestAChunkWithoutARequestIDIsRestoredOnItsOwn(t *testing.T) {
 	}
 }
 
-// The host offers its schema at plugin.register; Veil takes 5 where the
-// host has it, so payload chunks come without the bodies, and the original
-// one on a Host that does not, whose requests it stops.
+// The host offers its schema at plugin.register; Veil negotiates its own
+// range (5..maxSchemaVersion) on CPA v8 hosts, and falls back to schema 1 on
+// older hosts so it can stop their requests.
 func TestRegisterTakesTheHostsSchema(t *testing.T) {
 	runtime := &pluginRuntime{}
 	defer runtime.close()
 	dir := t.TempDir()
-	for host, want := range map[uint32]uint32{0: 1, 1: 1, 2: 1, 3: 1, 4: 1, 5: 5, 10: 5} {
+	for host, want := range map[uint32]uint32{0: 1, 1: 1, 2: 1, 3: 1, 4: 1, 5: 5, 10: 10, 99: maxSchemaVersion} {
 		raw, err := json.Marshal(abiLifecycleRequest{PluginDir: dir, SchemaVersion: host})
 		if err != nil {
 			t.Fatal(err)

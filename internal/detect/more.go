@@ -104,6 +104,10 @@ var moreRules = []rule{
 	{id: "bucket-path", kind: KindBucket, cat: "bucket", ok: bucketOK, fold: bucketHosts, back: 48, ahead: 80,
 		re: regexp.MustCompile(`(?:^|[^A-Za-z0-9.-])(?:s3(?:[.-](?:dualstack\.)?[a-z0-9-]+)?\.amazonaws\.com(?:\.cn)?|storage\.googleapis\.com|storage\.cloud\.google\.com` +
 			`|[a-z0-9]{3,24}\.blob\.core\.windows\.net|oss-[a-z0-9-]+\.aliyuncs\.com|[a-z0-9-]+\.digitaloceanspaces\.com)/(` + bucketRe + `)`)},
+
+	// Chinese Unified Social Credit Code (GB 32100-2015), 18 chars with mod-31 check digit.
+	{id: "uscc", kind: KindUSCC, cat: "uscc", needsDigit: true, needsUpper: true, bound: alnum, ok: usccOK,
+		re: regexp.MustCompile(`[159Y][1239][0-9]{6}[0-9A-HJ-NPQRTUWXY]{10}`)},
 }
 
 var bucketHosts = []string{"amazonaws.com", "googleapis.com", "cloud.google.com", "aliyuncs.com", "myqcloud.com", "windows.net",
@@ -485,4 +489,51 @@ var notBuckets = map[string]bool{
 func bucketOK(v string) bool {
 	l := strings.ToLower(v)
 	return len(l) >= 3 && !notBuckets[l] && strings.Trim(l, digits) != ""
+}
+
+const usccCharset = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+
+var (
+	usccWeights = [17]int{1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28}
+	usccCharVal = func() [256]int {
+		var t [256]int
+		for i := range t {
+			t[i] = -1
+		}
+		for i := 0; i < len(usccCharset); i++ {
+			t[usccCharset[i]] = i
+		}
+		return t
+	}()
+	usccPrefixes = map[string]bool{
+		"11": true, "12": true, "13": true, "19": true,
+		"51": true, "52": true, "53": true, "59": true,
+		"91": true, "92": true, "93": true, "Y1": true,
+	}
+	usccProvinces = map[string]bool{
+		"11": true, "12": true, "13": true, "14": true, "15": true,
+		"21": true, "22": true, "23": true,
+		"31": true, "32": true, "33": true, "34": true, "35": true, "36": true, "37": true,
+		"41": true, "42": true, "43": true, "44": true, "45": true, "46": true,
+		"50": true, "51": true, "52": true, "53": true, "54": true,
+		"61": true, "62": true, "63": true, "64": true, "65": true,
+		"71": true, "81": true, "82": true,
+	}
+)
+
+// usccOK validates a Chinese Unified Social Credit Code (GB 32100-2015).
+func usccOK(v string) bool {
+	if len(v) != 18 || !usccPrefixes[v[:2]] || !usccProvinces[v[2:4]] {
+		return false
+	}
+	sum := 0
+	for i := range 17 {
+		val := usccCharVal[v[i]]
+		if val < 0 {
+			return false
+		}
+		sum += val * usccWeights[i]
+	}
+	check := (31 - (sum % 31)) % 31
+	return v[17] == usccCharset[check]
 }

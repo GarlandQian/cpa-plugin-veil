@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/GarlandQian/cpa-plugin-veil/internal/records"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 )
 
 func TestRuntimeShutdownDrainsCallsStreamsAndRecords(t *testing.T) {

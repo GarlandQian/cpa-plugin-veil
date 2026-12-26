@@ -43,3 +43,17 @@ func ScopeFromValues(auth, xAPIKey, xGoogAPIKey string) string {
 	hex.Encode(buf[:], sum[:])
 	return string(buf[:])
 }
+
+// ResolveScope prefers the client API key hash from headers so existing
+// placeholders and management aliases stay unchanged, falling back to the
+// host-supplied CallerScope (for example Gemini ?key= requests whose API key
+// plugins cannot see in headers).
+func ResolveScope(headerScope, hostCallerScope string) string {
+	if headerScope != DefaultScope {
+		return headerScope
+	}
+	if cs := strings.TrimSpace(hostCallerScope); cs != "" {
+		return "host:" + cs
+	}
+	return DefaultScope
+}
