@@ -55,7 +55,7 @@ jobs:
             ext: dylib
           - goos: darwin
             goarch: arm64
-            runner: macos-15
+            runner: macos-15-intel
             ext: dylib
           - goos: windows
             goarch: amd64
@@ -86,6 +86,22 @@ jobs:
               -ldflags "-s -w -X main.pluginVersion=${VERSION}" \
               -o "dist/${LIB_NAME}" .
           rm -f "dist/${PLUGIN_ID}.h"
+
+      - name: Verify macOS artifact
+        if: matrix.goos == 'darwin'
+        run: |
+          set -euo pipefail
+          expected_arch="${{ matrix.goarch }}"
+          if [[ "${expected_arch}" == "amd64" ]]; then
+            expected_arch="x86_64"
+          fi
+          actual_arch="$(lipo -archs "dist/${LIB_NAME}")"
+          test "${actual_arch}" = "${expected_arch}"
+          if [[ "${{ matrix.goarch }}" == "arm64" ]]; then
+            codesign --verify --verbose=2 "dist/${LIB_NAME}"
+          fi
+          nm -gU "dist/${LIB_NAME}" | grep -q ' T _cliproxy_plugin_init$'
+          nm -gU "dist/${LIB_NAME}" | grep -q ' T _cliproxy_plugin_init_v2$'
 
       - name: Package plugin
         run: scripts/package-plugin.sh dist "${LIB_NAME}" "${ARCHIVE_NAME}"
